@@ -8,6 +8,7 @@ from collections import Counter
 import pandas as pd
 from database import SER_DATABASES
 import random
+from extract_text import TextFeatureExtractor, extract_text_features_for_speaker
 
 
 def main(args):
@@ -65,9 +66,22 @@ def main(args):
     #Get file paths and label in database
     speaker_files = database.get_files()
 
-    #Extract features
+    #Extract audio features
     features_data = extract_features(speaker_files, features, params)
     print(type(features_data["3M"]))
+
+    #Extract text features (using pre-extracted BERT features)
+    print('\nExtracting text features...')
+    text_extractor = TextFeatureExtractor(model_path=args.bert_model)
+    text_data = extract_text_features_for_speaker(speaker_files, dataset_dir, text_extractor)
+
+    #Merge text features into features_data
+    for speaker_id in text_data.keys():
+        if speaker_id in features_data:
+            features_data[speaker_id]['utt_text'] = text_data[speaker_id]['utt_text']
+            features_data[speaker_id]['text_features'] = text_data[speaker_id]['text_features']
+
+    print('\nText features extracted for', len(text_data), 'speakers')
     
     #Save features
     if args.save_dir is not None:
@@ -81,7 +95,7 @@ def main(args):
     classes = database.get_classes()
     n_speaker=len(features_data)
     n_class=len(classes)
-    class_dist= np.zeros((n_speaker,n_class),dtype=np.int)
+    class_dist= np.zeros((n_speaker,n_class),dtype=np.int64)
     speakers=[]
     data_shape=[]
     for i,speaker in enumerate(features_data.keys()):
@@ -167,6 +181,9 @@ def parse_arguments(argv):
     parser.add_argument('--save_label', type=str, default='multi345',
         help='Label to save the feature')
 
+    parser.add_argument('--bert_model', type=str, default='/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/bert-base-uncased',
+        help='Path to local BERT model directory or HuggingFace model name.')
+
     return parser.parse_args(argv)
 
 
@@ -182,6 +199,4 @@ def seed_everything(seed):
 
 
 if __name__ == '__main__':
-    args = parse_arguments(sys.argv[1:])
-    args.dataset = 'IEMOCAP'
     main(parse_arguments(sys.argv[1:]))

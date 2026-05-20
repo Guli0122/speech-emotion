@@ -11,9 +11,26 @@ import random
 from transformers import BertTokenizer, BertModel, Wav2Vec2ForCTC, Wav2Vec2CTCTokenizer, Wav2Vec2Processor, AutoTokenizer
 
              
+def expand_text_features_to_segments(text_features: np.ndarray, seg_nums: np.ndarray) -> np.ndarray:
+    """
+    Expand utterance-level text features to segment-level.
+
+    Args:
+        text_features: [num_utt, feature_dim]
+        seg_nums: [num_utt] number of segments per utterance
+
+    Returns:
+        seg_text_features: [sum(seg_nums), feature_dim]
+    """
+    seg_text_features = []
+    for i, num_segs in enumerate(seg_nums):
+        seg_text_features.extend([text_features[i]] * num_segs)
+    return np.array(seg_text_features)
+
+
 def extract_features(speaker_files, features, params):
     
-    processor = Wav2Vec2Processor.from_pretrained("/home/heqing001/Coding/SER_0915/features_extraction/pretrained_model/wav2vec2-base-960h")
+    processor = Wav2Vec2Processor.from_pretrained("/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h")
     speaker_features = defaultdict()
     # data_mfcc = list()
     for speaker_id in tqdm(speaker_files.keys()):
@@ -236,7 +253,7 @@ def segment_nd_features(input_values, mfcc, data, emotion, segment_size):
     data_tot = []
     sf = 0
     
-    processor = Wav2Vec2Processor.from_pretrained("/home/heqing001/Coding/SER_0915/features_extraction/pretrained_model/wav2vec2-base-960h")
+    processor = Wav2Vec2Processor.from_pretrained("/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h")
     
     for i in range(num_segs):
         # The last segment

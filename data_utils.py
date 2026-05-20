@@ -11,6 +11,7 @@ import random
 from PIL import Image, ImageOps
 import matplotlib.pyplot as plt
 from collections import defaultdict
+from features_extraction.features_util import expand_text_features_to_segments
 
 SCALER_TYPE = {'standard':'preprocessing.StandardScaler()',
                'minmax'  :'preprocessing.MinMaxScaler(feature_range=(0,1))'
@@ -27,13 +28,14 @@ class TrainDataset(torch.utils.data.Dataset):
         Labels for segments (note that one utterance might contain more than
         one segments) of shape `(N,)`.
     num_classes :
-        Number of classes.    
+        Number of classes.
     """
     def __init__(self, data, num_classes=4):
         super(TrainDataset).__init__()
         self.data_spec = data['seg_spec']
         self.data_mfcc = data['seg_mfcc']
         self.data_audio = data['seg_audio']
+        self.data_text = data.get('seg_text')  # Text features [N, 768]
         self.seg_label = data['seg_label']
         # self.target = target
         self.n_samples = len(self.seg_label)
@@ -44,11 +46,12 @@ class TrainDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, index):
         sample = {
-            'seg_spec': self.data_spec[index], 
+            'seg_spec': self.data_spec[index],
             'seg_mfcc': self.data_mfcc[index],
             'seg_audio': self.data_audio[index],
+            'seg_text': self.data_text[index] if self.data_text is not None else np.zeros(768),
             'seg_label': self.seg_label[index]
-            } 
+            }
         return sample
         
     def get_preds(self, preds):
@@ -122,7 +125,7 @@ class TestDataset(torch.utils.data.Dataset):
     ----------
     data : ndarray
         Input data of shape `N x C x H x W`, where `N` is the number of examples
-        (segments), C is number of input channels (3 in the case of image), `H` is image height, 
+        (segments), C is number of input channels (3 in the case of image), `H` is image height,
         `W` is image width
     actual_target : ndarray
         Actual target labels (labels for utterances) of shape `(U,)`, where
@@ -136,17 +139,18 @@ class TestDataset(torch.utils.data.Dataset):
     num_classes :
         Number of classes.
     """
-        
+
     def __init__(self, data, num_classes=4):
         super(TestDataset).__init__()
         # self.data = data
         self.data_spec = data['seg_spec']
         self.data_mfcc = data['seg_mfcc']
         self.data_audio = data['seg_audio']
+        self.data_text = data.get('seg_text')  # Text features [N, 768]
         # self.utter_label = data['utter_label']
         # self.seg_label = data['seg_label']
         # self.seg_num = data['seg_num']
-        
+
         self.target = data['seg_label']
         self.n_samples = len(self.target)
         self.actual_target = data['utter_label']
@@ -160,13 +164,14 @@ class TestDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, index):
         sample = {
-            'seg_spec': self.data_spec[index], 
+            'seg_spec': self.data_spec[index],
             'seg_mfcc': self.data_mfcc[index],
             'seg_audio': self.data_audio[index],
+            'seg_text': self.data_text[index] if self.data_text is not None else np.zeros(768),
             'seg_label': self.target[index]#,
             #'utter_label': self.actual_target[index],
             #'seg_num': self.num_segs[index]
-            } 
+            }
         return sample
         # return self.data[index], self.target[index]
 
@@ -321,6 +326,7 @@ class SERDataset:
 
         #get training spectrograms
         train_spec_data, train_mfcc_data, train_audio_data, train_seg_labels, train_labels = None, None, None, None, None
+        train_text_data = None
         for speaker_id in features_data.keys():
             if speaker_id in [val_speaker_id, test_speaker_id]:
                 continue
@@ -330,50 +336,76 @@ class SERDataset:
                 train_mfcc_data = features_data[speaker_id]['seg_mfcc'].astype(np.float32)
                 train_audio_data = features_data[speaker_id]['seg_audio'].astype(np.float32)
             else:
-                train_spec_data = np.concatenate((train_spec_data, 
+                train_spec_data = np.concatenate((train_spec_data,
                                             features_data[speaker_id]['seg_spec'].astype(np.float32) ),
                                             axis=0)
-                train_mfcc_data = np.concatenate((train_mfcc_data, 
+                train_mfcc_data = np.concatenate((train_mfcc_data,
                                             features_data[speaker_id]['seg_mfcc'].astype(np.float32) ),
                                             axis=0)
-                train_audio_data = np.concatenate((train_audio_data, 
+                train_audio_data = np.concatenate((train_audio_data,
                                             features_data[speaker_id]['seg_audio'].astype(np.float32) ),
                                             axis=0)
 
             #Concatenate the corresponding labels
             if train_seg_labels is None:
-                train_seg_labels = features_data[speaker_id]['seg_label'].astype(np.long)
-                train_labels = features_data[speaker_id]['utter_label'].astype(np.long)
+                train_seg_labels = features_data[speaker_id]['seg_label'].astype(np.int64)
+                train_labels = features_data[speaker_id]['utter_label'].astype(np.int64)
             else:
                 train_seg_labels = np.concatenate((train_seg_labels,
-                                               features_data[speaker_id]['seg_label'].astype(np.long)),
+                                               features_data[speaker_id]['seg_label'].astype(np.int64)),
                                                axis=0)
                 train_labels = np.concatenate((train_labels,
-                                               features_data[speaker_id]['utter_label'].astype(np.long)),
+                                               features_data[speaker_id]['utter_label'].astype(np.int64)),
                                                axis=0)
+
+            #Concatenate text features (expand utterance-level to segment-level)
+            if 'text_features' in features_data[speaker_id]:
+                seg_text = expand_text_features_to_segments(
+                    features_data[speaker_id]['text_features'],
+                    features_data[speaker_id]['seg_num']
+                )
+                if train_text_data is None:
+                    train_text_data = seg_text.astype(np.float32)
+                else:
+                    train_text_data = np.concatenate((train_text_data, seg_text.astype(np.float32)), axis=0)
                                              
         self.train_spec_data = train_spec_data
         self.train_mfcc_data = train_mfcc_data
         self.train_audio_data = train_audio_data
         self.train_seg_labels = train_seg_labels
         self.train_labels    = train_labels
+        self.train_text_data = train_text_data
         self.num_classes     = num_classes
         
         #get validation spectrograms
         self.val_spec_data  = features_data[val_speaker_id]['seg_spec'].astype(np.float32)
         self.val_mfcc_data  = features_data[val_speaker_id]['seg_mfcc'].astype(np.float32)
         self.val_audio_data  = features_data[val_speaker_id]['seg_audio'].astype(np.float32)
-        self.val_seg_labels = features_data[val_speaker_id]['seg_label'].astype(np.long)
-        self.val_labels     = features_data[val_speaker_id]['utter_label'].astype(np.long)
+        self.val_seg_labels = features_data[val_speaker_id]['seg_label'].astype(np.int64)
+        self.val_labels     = features_data[val_speaker_id]['utter_label'].astype(np.int64)
         self.val_num_segs   = features_data[val_speaker_id]['seg_num']
+        if 'text_features' in features_data[val_speaker_id]:
+            self.val_text_data = expand_text_features_to_segments(
+                features_data[val_speaker_id]['text_features'],
+                features_data[val_speaker_id]['seg_num']
+            ).astype(np.float32)
+        else:
+            self.val_text_data = np.zeros((sum(self.val_num_segs), 768), dtype=np.float32)
 
         #get test spectrograms
         self.test_spec_data  = features_data[test_speaker_id]['seg_spec'].astype(np.float32)
         self.test_mfcc_data  = features_data[test_speaker_id]['seg_mfcc'].astype(np.float32)
         self.test_audio_data  = features_data[test_speaker_id]['seg_audio'].astype(np.float32)
-        self.test_seg_labels = features_data[test_speaker_id]['seg_label'].astype(np.long)
-        self.test_labels     = features_data[test_speaker_id]['utter_label'].astype(np.long)
+        self.test_seg_labels = features_data[test_speaker_id]['seg_label'].astype(np.int64)
+        self.test_labels     = features_data[test_speaker_id]['utter_label'].astype(np.int64)
         self.test_num_segs   = features_data[test_speaker_id]['seg_num']
+        if 'text_features' in features_data[test_speaker_id]:
+            self.test_text_data = expand_text_features_to_segments(
+                features_data[test_speaker_id]['text_features'],
+                features_data[test_speaker_id]['seg_num']
+            ).astype(np.float32)
+        else:
+            self.test_text_data = np.zeros((sum(self.test_num_segs), 768), dtype=np.float32)
         '''
         # used when training with leave-one-session-out validation strategy
         self.val_spec_data = np.concatenate((self.val_spec_data, self.test_spec_data), axis=0)
@@ -419,22 +451,25 @@ class SERDataset:
         self.train_data["seg_mfcc"] = self.train_mfcc_data
         self.train_data["seg_audio"] = self.train_audio_data
         self.train_data["seg_label"] = self.train_seg_labels
+        self.train_data["seg_text"] = self.train_text_data if self.train_text_data is not None else np.zeros((len(self.train_seg_labels), 768))
         # self.train_data["utter_label"] = self.train_labels
 
         #self.val_data = self.val_spec_data, self.val_mfcc_data
         self.val_data = defaultdict()
         self.val_data["seg_spec"] = self.val_spec_data
-        self.val_data["seg_mfcc"] = self.val_mfcc_data       
-        self.val_data["seg_audio"] = self.val_audio_data  
+        self.val_data["seg_mfcc"] = self.val_mfcc_data
+        self.val_data["seg_audio"] = self.val_audio_data
+        self.val_data["seg_text"] = self.val_text_data
         self.val_data["seg_label"] = self.val_seg_labels
         self.val_data["utter_label"] = self.val_labels
         self.val_data["seg_num"] = self.val_num_segs
-                
+
         #self.test_data = self.test_spec_data, self.test_mfcc_data
         self.test_data = defaultdict()
         self.test_data["seg_spec"] = self.test_spec_data
         self.test_data["seg_mfcc"] = self.test_mfcc_data
         self.test_data["seg_audio"] = self.test_audio_data
+        self.test_data["seg_text"] = self.test_text_data
         self.test_data["seg_label"] = self.test_seg_labels
         self.test_data["utter_label"] = self.test_labels
         self.test_data["seg_num"] = self.test_num_segs
@@ -619,14 +654,176 @@ def random_oversample(data, labels):
     fh = data.shape[2]
     fw = data.shape[3]
     n_features= fh*fw
-        
+
     data = np.squeeze(data,axis=1)
     data = np.reshape(data,(n_samples, n_features))
     data_resampled, label_resampled = ros.fit_resample(data, labels)
     n_samples = data_resampled.shape[0]
     data_resampled = np.reshape(data_resampled,(n_samples,fh,fw))
     data_resampled = np.expand_dims(data_resampled, axis=1)
-    
+
     return data_resampled, label_resampled
+
+
+# =============================================================================
+# TAU-CA-MSER: Utterance-level Dataset for multimodal training
+# =============================================================================
+
+class TextAudioUtteranceDataset(torch.utils.data.Dataset):
+    """
+    Utterance-level dataset that groups segments per utterance.
+
+    Each __getitem__ returns all segments of one utterance plus its transcript.
+    Key design: text is utterance-level, audio is grouped into segments.
+
+    Returns:
+        seg_spec:     [K, C, F, T]
+        seg_mfcc:     [K, 300, 40]
+        seg_audio:    [K, wav_len]
+        seg_mask:     [K]  (1 for valid, 0 for padding)
+        text_features:[768] pre-extracted BERT features
+        label:        int
+    """
+    def __init__(self, speaker_data, num_classes=4, max_seg_per_utt=None):
+        """
+        Args:
+            speaker_data: dict with keys 'seg_spec', 'seg_mfcc', 'seg_audio',
+                          'seg_label', 'utter_label', 'seg_num',
+                          and optionally 'text_features', 'utt_text'.
+            max_seg_per_utt: if set, randomly sample at most K segments per utterance
+                             during training.
+        """
+        super().__init__()
+        self.seg_spec = speaker_data['seg_spec'].astype(np.float32)
+        self.seg_mfcc = speaker_data['seg_mfcc'].astype(np.float32)
+        self.seg_audio = speaker_data['seg_audio'].astype(np.float32)
+        self.seg_label = speaker_data['seg_label'].astype(np.int64)
+        self.utter_label = speaker_data['utter_label'].astype(np.int64)
+        self.seg_num = speaker_data['seg_num'].astype(np.int64)
+
+        self.text_features = speaker_data.get('text_features')
+        if self.text_features is not None:
+            self.text_features = self.text_features.astype(np.float32)
+
+        self.max_seg_per_utt = max_seg_per_utt
+        self.num_classes = num_classes
+
+        # Build utterance index: seg_start[i]:seg_end[i] = segments for utterance i
+        self.utter_seg_start = []
+        self.utter_seg_end = []
+        start = 0
+        for n in self.seg_num:
+            self.utter_seg_start.append(start)
+            self.utter_seg_end.append(start + int(n))
+            start += int(n)
+        self.n_utterances = len(self.seg_num)
+
+    def __len__(self):
+        return self.n_utterances
+
+    def __getitem__(self, index):
+        start = self.utter_seg_start[index]
+        end = self.utter_seg_end[index]
+        K = end - start
+
+        # Optionally sample a subset of segments (for training memory control)
+        if self.max_seg_per_utt is not None and K > self.max_seg_per_utt:
+            indices = np.random.choice(K, self.max_seg_per_utt, replace=False)
+            indices = sorted(indices)
+        else:
+            indices = list(range(K))
+
+        actual_K = len(indices)
+        seg_indices = [start + i for i in indices]
+
+        seg_spec = self.seg_spec[seg_indices]
+        seg_mfcc = self.seg_mfcc[seg_indices]
+        seg_audio = self.seg_audio[seg_indices]
+        seg_mask = np.ones(actual_K, dtype=np.float32)
+
+        label = self.utter_label[index]
+        text_feat = self.text_features[index] if self.text_features is not None else np.zeros(768, dtype=np.float32)
+
+        return {
+            'seg_spec': seg_spec,
+            'seg_mfcc': seg_mfcc,
+            'seg_audio': seg_audio,
+            'seg_mask': seg_mask,
+            'text_features': text_feat,
+            'label': int(label)
+        }
+
+    def get_preds(self, preds):
+        """Utterance-level predictions are already per-utterance."""
+        return np.argmax(preds, axis=1)
+
+    def weighted_accuracy(self, predictions):
+        acc = (self.utter_label == predictions).sum() / self.n_utterances
+        return acc
+
+    def unweighted_accuracy(self, predictions):
+        class_acc = 0
+        n_classes = 0
+        for c in range(self.num_classes):
+            class_pred = np.multiply((self.utter_label == predictions),
+                                     (self.utter_label == c)).sum()
+            if (self.utter_label == c).sum() > 0:
+                class_pred /= (self.utter_label == c).sum()
+                n_classes += 1
+                class_acc += class_pred
+        return class_acc / n_classes
+
+    def confusion_matrix_iemocap(self, utt_preds):
+        conf = confusion_matrix(self.utter_label, utt_preds)
+        conf_fmt = pd.DataFrame({"ang": conf[:, 0], "sad": conf[:, 1],
+                             "hap": conf[:, 2], "neu": conf[:, 3]})
+        conf_fmt = conf_fmt.to_string(index=False)
+        print(conf_fmt)
+        return (conf, conf_fmt)
+
+
+def text_audio_collate_fn(batch):
+    """
+    Collate function for TextAudioUtteranceDataset.
+    Pads segments within each utterance to K_max in the batch.
+    """
+    B = len(batch)
+
+    # Find max K in batch
+    K_list = [item['seg_spec'].shape[0] for item in batch]
+    K_max = max(K_list)
+
+    C = batch[0]['seg_spec'].shape[1] if len(batch[0]['seg_spec'].shape) > 1 else 1
+    F = batch[0]['seg_spec'].shape[-2] if len(batch[0]['seg_spec'].shape) > 1 else batch[0]['seg_spec'].shape[1]
+    T = batch[0]['seg_spec'].shape[-1]
+    D_mfcc = batch[0]['seg_mfcc'].shape[-1]
+    wav_len = batch[0]['seg_audio'].shape[-1]
+    D_text = batch[0]['text_features'].shape[-1]
+
+    # Pre-allocate padded tensors
+    seg_spec = torch.zeros(B, K_max, C, F, T)
+    seg_mfcc = torch.zeros(B, K_max, T, D_mfcc)
+    seg_audio = torch.zeros(B, K_max, wav_len)
+    seg_mask = torch.zeros(B, K_max)
+    text_features = torch.zeros(B, D_text)
+    labels = torch.zeros(B, dtype=torch.long)
+
+    for i, item in enumerate(batch):
+        K = item['seg_spec'].shape[0]
+        seg_spec[i, :K] = torch.tensor(item['seg_spec'])
+        seg_mfcc[i, :K] = torch.tensor(item['seg_mfcc'])
+        seg_audio[i, :K] = torch.tensor(item['seg_audio'])
+        seg_mask[i, :K] = torch.tensor(item['seg_mask'])
+        text_features[i] = torch.tensor(item['text_features'])
+        labels[i] = item['label']
+
+    return {
+        'seg_spec': seg_spec,
+        'seg_mfcc': seg_mfcc,
+        'seg_audio': seg_audio,
+        'seg_mask': seg_mask,
+        'text_features': text_features,
+        'label': labels
+    }
 
 

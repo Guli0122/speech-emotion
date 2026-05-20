@@ -86,6 +86,26 @@ class IEMOCAP_database():
         
         return classes
 
+    def get_transcript_path(self, session_name, conversation_folder, speaker_letter):
+        """
+        Get the path to the transcription file for a given speaker.
+
+        Path format: SessionX/sentences/<conversation>/transcriptions/<conversation>_<F/M>.txt
+        Example: Session1/sentences/Ses01F_impro01/transcriptions/Ses01F_impro01_F.txt
+        """
+        base_path = os.path.join(self.database_dir, session_name, "sentences")
+        conv_dir = os.path.join(base_path, conversation_folder, "transcriptions")
+        transcript_file = os.path.join(conv_dir, f"{conversation_folder}_{speaker_letter}.txt")
+        return transcript_file
+
+    def load_transcription(self, transcript_path):
+        """Load transcription content from a transcript file."""
+        if not os.path.exists(transcript_path):
+            return ""
+        with open(transcript_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+        return content
+
     def get_files(self):
         """
         Get all the required .wav file paths for each speaker and organized into
