@@ -665,6 +665,124 @@ def random_oversample(data, labels):
     return data_resampled, label_resampled
 
 
+def _merge_speaker_data(features_data, speaker_ids, text_dim=768):
+    """Merge per-speaker feature dictionaries into one split dictionary."""
+    all_data = defaultdict(list)
+    all_text = []
+
+    for speaker_id in speaker_ids:
+        if speaker_id not in features_data:
+            raise KeyError(f"Speaker {speaker_id} is not present in features_data.")
+
+        data = features_data[speaker_id]
+        for key in ['seg_spec', 'seg_mfcc', 'seg_audio', 'seg_label', 'utter_label', 'seg_num']:
+            all_data[key].append(data[key])
+
+        n_utterances = len(data['utter_label'])
+        if 'text_features' in data:
+            text_features = np.asarray(data['text_features'])
+            if text_features.shape[0] != n_utterances:
+                raise ValueError(
+                    f"Speaker {speaker_id} has {text_features.shape[0]} text features "
+                    f"but {n_utterances} utterance labels."
+                )
+        else:
+            print(f"[WARN] Speaker {speaker_id} has no text_features; using zero text embeddings.")
+            text_features = np.zeros((n_utterances, text_dim), dtype=np.float32)
+        all_data['text_features'].append(text_features)
+
+        if 'utt_text' in data:
+            utt_text = list(data.get('utt_text', []))
+            if len(utt_text) != n_utterances:
+                raise ValueError(
+                    f"Speaker {speaker_id} has {len(utt_text)} transcripts "
+                    f"but {n_utterances} utterances."
+                )
+            all_text.extend(utt_text)
+        else:
+            all_text.extend([""] * n_utterances)
+
+    merged = {}
+    for key, value in all_data.items():
+        merged[key] = np.concatenate(value, axis=0)
+    merged['utt_text'] = all_text
+
+    if merged['text_features'].shape[0] != merged['utter_label'].shape[0]:
+        raise ValueError("Merged text feature count does not match utterance label count.")
+    if merged['seg_spec'].shape[0] != int(np.sum(merged['seg_num'])):
+        raise ValueError("Merged segment count does not match sum(seg_num).")
+
+    return merged
+
+
+def _fit_spec_scalers(spec_data):
+    """Fit one MinMaxScaler per spectrogram channel on training data only."""
+    nch = spec_data.shape[1]
+    nfreq = spec_data.shape[2]
+    rearranged = spec_data.transpose(1, 0, 3, 2).reshape(nch, -1, nfreq)
+
+    scalers = []
+    for ch in range(nch):
+        scaler = preprocessing.MinMaxScaler(feature_range=(0, 1))
+        scaler.fit(rearranged[ch])
+        scalers.append(scaler)
+    return scalers
+
+
+def _transform_spec_with_scalers(spec_data, scalers):
+    """Apply training-set spectrogram scalers to a split."""
+    spec_data = spec_data.astype(np.float32, copy=True)
+    nch = spec_data.shape[1]
+    nfreq = spec_data.shape[2]
+    ntime = spec_data.shape[3]
+    if nch != len(scalers):
+        raise ValueError(f"Expected {len(scalers)} spec channels, got {nch}.")
+
+    rearranged = spec_data.transpose(1, 0, 3, 2).reshape(nch, -1, nfreq)
+    for ch, scaler in enumerate(scalers):
+        rearranged[ch] = scaler.transform(rearranged[ch])
+
+    return rearranged.reshape(nch, -1, ntime, nfreq).transpose(1, 0, 3, 2)
+
+
+def _prepare_tau_split_data(split_data, scalers):
+    """Normalize and convert spectrograms for the utterance-level TAU model."""
+    prepared = dict(split_data)
+    spec_data = _transform_spec_with_scalers(prepared['seg_spec'], scalers)
+    spec_data = np.clip(spec_data, 0.0, 1.0).astype(np.float32)
+
+    if spec_data.shape[1] == 1:
+        spec_data = np.repeat(spec_data, 3, axis=1)
+    elif spec_data.shape[1] != 3:
+        raise ValueError(f"TAU model expects 1 or 3 spectrogram channels, got {spec_data.shape[1]}.")
+
+    prepared['seg_spec'] = np.flip(spec_data, axis=2).astype(np.float32)
+    return prepared
+
+
+def build_text_audio_datasets(features_data, train_speaker_ids, val_speaker_id,
+                              test_speaker_id, max_train_seg_per_utt=8,
+                              text_dim=768):
+    """Build split-aware A5 datasets with train-only spectrogram scaling."""
+    train_data = _merge_speaker_data(features_data, train_speaker_ids, text_dim=text_dim)
+    val_data = _merge_speaker_data(features_data, [val_speaker_id], text_dim=text_dim)
+    test_data = _merge_speaker_data(features_data, [test_speaker_id], text_dim=text_dim)
+
+    scalers = _fit_spec_scalers(train_data['seg_spec'].astype(np.float32))
+    train_data = _prepare_tau_split_data(train_data, scalers)
+    val_data = _prepare_tau_split_data(val_data, scalers)
+    test_data = _prepare_tau_split_data(test_data, scalers)
+
+    train_dataset = TextAudioUtteranceDataset(
+        train_data, max_seg_per_utt=max_train_seg_per_utt, random_sample=True)
+    val_dataset = TextAudioUtteranceDataset(
+        val_data, max_seg_per_utt=None, random_sample=False)
+    test_dataset = TextAudioUtteranceDataset(
+        test_data, max_seg_per_utt=None, random_sample=False)
+
+    return train_dataset, val_dataset, test_dataset, scalers
+
+
 # =============================================================================
 # TAU-CA-MSER: Utterance-level Dataset for multimodal training
 # =============================================================================
@@ -684,14 +802,16 @@ class TextAudioUtteranceDataset(torch.utils.data.Dataset):
         text_features:[768] pre-extracted BERT features
         label:        int
     """
-    def __init__(self, speaker_data, num_classes=4, max_seg_per_utt=None):
+    def __init__(self, speaker_data, num_classes=4, max_seg_per_utt=None,
+                 random_sample=True):
         """
         Args:
             speaker_data: dict with keys 'seg_spec', 'seg_mfcc', 'seg_audio',
                           'seg_label', 'utter_label', 'seg_num',
                           and optionally 'text_features', 'utt_text'.
-            max_seg_per_utt: if set, randomly sample at most K segments per utterance
-                             during training.
+            max_seg_per_utt: if set, use at most K segments per utterance.
+            random_sample: if True, randomly sample segments when truncating;
+                           otherwise use the first K segments deterministically.
         """
         super().__init__()
         self.seg_spec = speaker_data['seg_spec'].astype(np.float32)
@@ -706,6 +826,7 @@ class TextAudioUtteranceDataset(torch.utils.data.Dataset):
             self.text_features = self.text_features.astype(np.float32)
 
         self.max_seg_per_utt = max_seg_per_utt
+        self.random_sample = random_sample
         self.num_classes = num_classes
 
         # Build utterance index: seg_start[i]:seg_end[i] = segments for utterance i
@@ -717,6 +838,8 @@ class TextAudioUtteranceDataset(torch.utils.data.Dataset):
             self.utter_seg_end.append(start + int(n))
             start += int(n)
         self.n_utterances = len(self.seg_num)
+        if self.text_features is not None and self.text_features.shape[0] != self.n_utterances:
+            raise ValueError("text_features must be utterance-level and match seg_num length.")
 
     def __len__(self):
         return self.n_utterances
@@ -728,8 +851,11 @@ class TextAudioUtteranceDataset(torch.utils.data.Dataset):
 
         # Optionally sample a subset of segments (for training memory control)
         if self.max_seg_per_utt is not None and K > self.max_seg_per_utt:
-            indices = np.random.choice(K, self.max_seg_per_utt, replace=False)
-            indices = sorted(indices)
+            if self.random_sample:
+                indices = np.random.choice(K, self.max_seg_per_utt, replace=False)
+                indices = sorted(indices)
+            else:
+                indices = list(range(self.max_seg_per_utt))
         else:
             indices = list(range(K))
 
@@ -796,13 +922,14 @@ def text_audio_collate_fn(batch):
     C = batch[0]['seg_spec'].shape[1] if len(batch[0]['seg_spec'].shape) > 1 else 1
     F = batch[0]['seg_spec'].shape[-2] if len(batch[0]['seg_spec'].shape) > 1 else batch[0]['seg_spec'].shape[1]
     T = batch[0]['seg_spec'].shape[-1]
+    T_mfcc = batch[0]['seg_mfcc'].shape[-2]
     D_mfcc = batch[0]['seg_mfcc'].shape[-1]
     wav_len = batch[0]['seg_audio'].shape[-1]
     D_text = batch[0]['text_features'].shape[-1]
 
     # Pre-allocate padded tensors
     seg_spec = torch.zeros(B, K_max, C, F, T)
-    seg_mfcc = torch.zeros(B, K_max, T, D_mfcc)
+    seg_mfcc = torch.zeros(B, K_max, T_mfcc, D_mfcc)
     seg_audio = torch.zeros(B, K_max, wav_len)
     seg_mask = torch.zeros(B, K_max)
     text_features = torch.zeros(B, D_text)
@@ -810,11 +937,11 @@ def text_audio_collate_fn(batch):
 
     for i, item in enumerate(batch):
         K = item['seg_spec'].shape[0]
-        seg_spec[i, :K] = torch.tensor(item['seg_spec'])
-        seg_mfcc[i, :K] = torch.tensor(item['seg_mfcc'])
-        seg_audio[i, :K] = torch.tensor(item['seg_audio'])
-        seg_mask[i, :K] = torch.tensor(item['seg_mask'])
-        text_features[i] = torch.tensor(item['text_features'])
+        seg_spec[i, :K] = torch.as_tensor(item['seg_spec'])
+        seg_mfcc[i, :K] = torch.as_tensor(item['seg_mfcc'])
+        seg_audio[i, :K] = torch.as_tensor(item['seg_audio'])
+        seg_mask[i, :K] = torch.as_tensor(item['seg_mask'])
+        text_features[i] = torch.as_tensor(item['text_features'])
         labels[i] = item['label']
 
     return {
@@ -825,5 +952,3 @@ def text_audio_collate_fn(batch):
         'text_features': text_features,
         'label': labels
     }
-
-

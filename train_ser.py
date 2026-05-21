@@ -1,7 +1,7 @@
 import sys
 import argparse
 import pickle
-from data_utils import SERDataset, TextAudioUtteranceDataset, text_audio_collate_fn
+from data_utils import SERDataset, text_audio_collate_fn, build_text_audio_datasets
 from data_utils import TrainDataset, TestDataset
 import torch
 import numpy as np
@@ -47,6 +47,8 @@ def main(args):
         'lambda_kl': args.lambda_kl,
         'p_drop_audio': args.p_drop_audio,
         'p_drop_text': args.p_drop_text,
+        'max_seg_per_utt': args.max_seg_per_utt,
+        'freeze_wav2vec2': args.freeze_wav2vec2,
     }
 
     print('*' * 40)
@@ -111,6 +113,10 @@ def parse_arguments(argv):
     parser.add_argument('--lambda_kl', type=float, default=0.0001)
     parser.add_argument('--p_drop_audio', type=float, default=0.1)
     parser.add_argument('--p_drop_text', type=float, default=0.1)
+    parser.add_argument('--max_seg_per_utt', type=int, default=8,
+        help='Maximum audio segments per utterance during TAU training. Val/test use all segments.')
+    parser.add_argument('--freeze_wav2vec2', action='store_true',
+        help='Freeze Wav2Vec2 parameters in the A5 full model.')
 
     return parser.parse_args(argv)
 
@@ -118,70 +124,6 @@ def parse_arguments(argv):
 # =============================================================================
 # TAU-CA-MSER Training
 # =============================================================================
-
-def _build_utterance_dataset(features_data, speaker_ids):
-    """Build TextAudioUtteranceDataset from a list of speaker IDs."""
-    from sklearn import preprocessing
-    from collections import defaultdict
-
-    all_data = defaultdict(list)
-    for spk in speaker_ids:
-        data = features_data[spk]
-        for key in ['seg_spec', 'seg_mfcc', 'seg_audio', 'seg_label', 'utter_label', 'seg_num']:
-            all_data[key].append(data[key])
-
-        if 'text_features' in data:
-            all_data['text_features'].append(data['text_features'])
-        if 'utt_text' in data:
-            all_data.setdefault('utt_text', [])
-            all_data['utt_text'].extend(data.get('utt_text', []))
-
-    # Concatenate
-    merged = {}
-    for key in all_data:
-        if key == 'utt_text':
-            merged[key] = all_data[key]
-        else:
-            merged[key] = np.concatenate(all_data[key], axis=0)
-
-    # --- Normalize spectrogram (MinMax to [0,1]) ---
-    nch = merged['seg_spec'].shape[1]
-    nfreq = merged['seg_spec'].shape[2]
-    ntime = merged['seg_spec'].shape[3]
-    spec_data = merged['seg_spec']
-
-    rearrange = lambda x: x.transpose(1, 0, 3, 2).reshape(nch, -1, nfreq)
-    spec_data = rearrange(spec_data)
-
-    scaler = preprocessing.MinMaxScaler(feature_range=(0, 1))
-    for ch in range(nch):
-        scaler.fit(spec_data[ch])
-        spec_data[ch] = scaler.transform(spec_data[ch])
-
-    rearrange = lambda x: x.reshape(nch, -1, ntime, nfreq).transpose(1, 0, 3, 2)
-    spec_data = rearrange(spec_data)
-
-    # --- Convert 1-channel to 3-channel grayscale with AlexNet preprocessing ---
-    # Replicates SERDataset._spec_to_gray logic in numpy/torch
-    spec_data = np.clip(spec_data, 0.0, 1.0).astype(np.float32)
-    N = spec_data.shape[0]
-    F = spec_data.shape[2]
-    T_ = spec_data.shape[3]
-
-    # Pre-allocate: [N, 3, 256, 256] after resize
-    # We'll resize on-the-fly in forward to save memory, just duplicate channels here
-    # Actually: AlexNet expects [3, 256, 384], so just do channel repeat and let
-    # torchvision's Resize handle spatial transform in forward.
-
-    # Repeat 1 channel -> 3 channels (gray image)
-    spec_data = np.repeat(spec_data, 3, axis=1)  # [N, 3, F, T]
-    # Flip frequency axis (original code does this)
-    spec_data = np.flip(spec_data, axis=2)
-
-    merged['seg_spec'] = spec_data.astype(np.float32)
-
-    return TextAudioUtteranceDataset(merged, max_seg_per_utt=8)
-
 
 def train_tau_ca_mser(features_data, params, save_label='default'):
     """Train TAU-CA-MSER: utterance-level multimodal model."""
@@ -195,10 +137,15 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
     print(f"Val speaker:   {val_id}")
     print(f"Test speaker:  {test_id}")
 
-    # Build datasets
-    train_dataset = _build_utterance_dataset(features_data, train_speakers)
-    val_dataset = _build_utterance_dataset(features_data, [val_id])
-    test_dataset = _build_utterance_dataset(features_data, [test_id])
+    # Build A5 datasets. The spectrogram scaler is fit on train speakers only;
+    # validation/test keep all utterance segments deterministically.
+    train_dataset, val_dataset, test_dataset, _ = build_text_audio_datasets(
+        features_data,
+        train_speaker_ids=train_speakers,
+        val_speaker_id=val_id,
+        test_speaker_id=test_id,
+        max_train_seg_per_utt=params.get('max_seg_per_utt', 8),
+    )
 
     train_loader = torch.utils.data.DataLoader(
         train_dataset, batch_size=params['batch_size'], shuffle=True,
@@ -211,13 +158,14 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
         collate_fn=text_audio_collate_fn)
 
     # Device
-    device = torch.device("cuda:0") if params['use_gpu'] == 1 else torch.device("cpu")
+    device = torch.device("cuda:0") if params['use_gpu'] == 1 and torch.cuda.is_available() else torch.device("cpu")
     print(f"Using device: {device}")
 
     # Model
     model = TextAudioSERModel(
         num_classes=4,
         wav2vec2_path=params.get('wav2vec2_path'),
+        freeze_wav2vec2=params.get('freeze_wav2vec2', False),
     ).to(device)
     print(f"Trainable params: {count_parameters(model)}")
 
@@ -226,6 +174,7 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
     beta_audio = params.get('beta_audio', 0.2)
     beta_text = params.get('beta_text', 0.2)
     beta_seg = params.get('beta_seg', 0.1)
+    lambda_kl = params.get('lambda_kl', 0.0001)
     p_drop_audio = params.get('p_drop_audio', 0.0)
     p_drop_text = params.get('p_drop_text', 0.0)
 
@@ -236,6 +185,7 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
     loss_fmt = "{:.04f}"
     acc_fmt = "{:.02f}"
     best_val_acc = -1e8
+    save_label = save_label or f"tau_ca_mser_val{val_id}_test{test_id}"
     save_path = save_label + '.pth'
     best_epoch = 0
 
@@ -249,8 +199,8 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
         total_loss = 0
         total_l_f = 0
         total_l_clip = 0
-        all_preds = []
-        all_labels = []
+        total_w_a = 0
+        total_w_t = 0
 
         with tqdm(train_loader) as td:
             for batch in td:
@@ -263,25 +213,19 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
                 text_feat = batch['text_features'].to(device)
                 labels = batch['label'].to(device)
 
-                # Modality dropout
-                drop_a = random.random() < p_drop_audio
-                drop_t = random.random() < p_drop_text
-
                 outputs = model(seg_spec, seg_mfcc, seg_audio, seg_mask, text_feat,
-                                return_clip=True, drop_audio=drop_a, drop_text=drop_t)
+                                return_clip=True,
+                                p_drop_audio=p_drop_audio,
+                                p_drop_text=p_drop_text)
 
                 B, K_max = seg_mask.shape
 
                 # Segment loss (per-segment CE, only valid positions)
                 seg_logits = outputs['S']  # [B, K_max, 4]
                 labels_expanded = labels.unsqueeze(1).expand(-1, K_max)  # [B, K_max]
-                seg_loss = criterion_ce(seg_logits.reshape(-1, 4), labels_expanded.reshape(-1))
-                # Weight by valid mask
-                valid_count = seg_mask.sum()
-                if valid_count > 0:
-                    seg_loss = (criterion_ce(seg_logits[seg_mask.bool()],
-                                labels_expanded[seg_mask.bool()]) if valid_count > 1
-                                else torch.tensor(0.0, device=device))
+                valid_mask = seg_mask.bool()
+                if valid_mask.any():
+                    seg_loss = criterion_ce(seg_logits[valid_mask], labels_expanded[valid_mask])
                 else:
                     seg_loss = torch.tensor(0.0, device=device)
 
@@ -295,7 +239,7 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
                 # Total
                 l_total = (l_f + lambda_clip * l_clip +
                            beta_audio * l_a + beta_text * l_t +
-                           beta_seg * seg_loss + l_kl)
+                           beta_seg * seg_loss + lambda_kl * l_kl)
 
                 l_total.backward()
                 optimizer.step()
@@ -303,11 +247,8 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
                 total_loss += l_total.item()
                 total_l_f += l_f.item()
                 total_l_clip += l_clip.item()
-
-                # Track predictions
-                preds = outputs['M'].argmax(dim=1).cpu().numpy()
-                all_preds.extend(preds)
-                all_labels.extend(labels.cpu().numpy())
+                total_w_a += outputs['weight_a'].mean().item()
+                total_w_t += outputs['weight_t'].mean().item()
 
                 td.set_postfix(loss=f"{l_total.item():.4f}", clip=f"{l_clip.item():.3f}")
 
@@ -316,12 +257,15 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
             model.eval()
             val_preds = []
             val_labels_list = []
+            val_loss = 0
             for batch in val_loader:
+                labels = batch['label'].to(device)
                 outputs = model(batch['seg_spec'].to(device),
                                 batch['seg_mfcc'].to(device),
                                 batch['seg_audio'].to(device),
                                 batch['seg_mask'].to(device),
                                 batch['text_features'].to(device))
+                val_loss += criterion_ce(outputs['M'], labels).item()
                 val_preds.extend(outputs['M'].argmax(dim=1).cpu().numpy())
                 val_labels_list.extend(batch['label'].numpy())
 
@@ -346,22 +290,30 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
 
         print(f"Epoch {epoch+1:3d} | Loss: {total_loss/len(train_loader):.4f} "
               f"L_f: {total_l_f/len(train_loader):.4f} L_clip: {total_l_clip/len(train_loader):.4f} "
-              f"Val WA: {val_wa:.2f} UA: {val_ua:.2f} | Best: {best_epoch+1}")
+              f"W_a: {total_w_a/len(train_loader):.3f} W_t: {total_w_t/len(train_loader):.3f} "
+              f"ValLoss: {val_loss/len(val_loader):.4f} Val WA: {val_wa:.2f} UA: {val_ua:.2f} | Best: {best_epoch+1}")
 
         if epoch - best_epoch >= params['early_stop'] and epoch > 5:
             break
 
     # Test
     with torch.no_grad():
-        model.load_state_dict(torch.load(save_path))
+        model.load_state_dict(torch.load(save_path, map_location=device))
         model.eval()
         test_preds, test_labels = [], []
+        test_loss = 0
+        test_w_a = 0
+        test_w_t = 0
         for batch in test_loader:
+            labels = batch['label'].to(device)
             outputs = model(batch['seg_spec'].to(device),
                             batch['seg_mfcc'].to(device),
                             batch['seg_audio'].to(device),
                             batch['seg_mask'].to(device),
                             batch['text_features'].to(device))
+            test_loss += criterion_ce(outputs['M'], labels).item()
+            test_w_a += outputs['weight_a'].mean().item()
+            test_w_t += outputs['weight_t'].mean().item()
             test_preds.extend(outputs['M'].argmax(dim=1).cpu().numpy())
             test_labels.extend(batch['label'].numpy())
 
@@ -379,10 +331,12 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
         test_ua = (class_acc / n_c * 100) if n_c > 0 else 0
 
         print("*" * 40)
-        print(f"RESULTS ON TEST SET: WA: {test_wa:.2f}  UA: {test_ua:.2f}")
+        print(f"RESULTS ON TEST SET: Loss: {test_loss/len(test_loader):.4f} "
+              f"WA: {test_wa:.2f}  UA: {test_ua:.2f} "
+              f"W_a: {test_w_a/len(test_loader):.3f} W_t: {test_w_t/len(test_loader):.3f}")
 
     return (epoch, best_epoch, [], [], [], [], [], [],
-            f"{0:.4f}", f"{test_wa:.2f}", f"{test_ua:.2f}", None)
+            f"{test_loss/len(test_loader):.4f}", f"{test_wa:.2f}", f"{test_ua:.2f}", None)
 
 
 # =============================================================================
@@ -441,9 +395,12 @@ def train(dataset, params, save_label='default'):
 
     print("pytorch version: ", torch.__version__)
     print("cuda version: ", torch.version.cuda)
-    print("gpu name: ", torch.cuda.get_device_name())
+    if params['use_gpu'] == 1 and torch.cuda.is_available():
+        print("gpu name: ", torch.cuda.get_device_name())
+    else:
+        print("gpu name: CPU")
 
-    device = torch.device("cuda:0") if params['use_gpu'] == 1 else torch.device("cpu")
+    device = torch.device("cuda:0") if params['use_gpu'] == 1 and torch.cuda.is_available() else torch.device("cpu")
     multimodal = params.get('multimodal', False)
     contrastive_weight = params.get('contrastive_weight', 0.1)
     wav2vec2_path = params.get('wav2vec2_path')
@@ -460,6 +417,7 @@ def train(dataset, params, save_label='default'):
     loss_fmt = "{:.04f}"
     acc_fmt2 = "{:.02f}"
     best_val_acc = -1e8
+    save_label = save_label or f"ser_val{params['val_id']}_test{params['test_id']}"
     save_path = save_label + '.pth'
     best_epoch = 0
     all_train_loss, all_train_wa, all_train_ua = [], [], []
@@ -517,7 +475,7 @@ def train(dataset, params, save_label='default'):
             break
 
     with torch.no_grad():
-        model.load_state_dict(torch.load(save_path))
+        model.load_state_dict(torch.load(save_path, map_location=device))
         test_result, conf = test('TEST', params, model, criterion_ce, test_dataset,
                                   batch_size=64, device=device, return_matrix=True,
                                   multimodal=multimodal)
@@ -538,8 +496,9 @@ def seed_everything(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
 

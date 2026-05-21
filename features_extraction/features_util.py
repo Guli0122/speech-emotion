@@ -29,8 +29,11 @@ def expand_text_features_to_segments(text_features: np.ndarray, seg_nums: np.nda
 
 
 def extract_features(speaker_files, features, params):
-    
-    processor = Wav2Vec2Processor.from_pretrained("/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h")
+    wav2vec2_path = params.get(
+        'wav2vec2_path',
+        "/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h"
+    )
+    processor = Wav2Vec2Processor.from_pretrained(wav2vec2_path)
     speaker_features = defaultdict()
     # data_mfcc = list()
     for speaker_id in tqdm(speaker_files.keys()):
@@ -56,7 +59,9 @@ def extract_features(speaker_files, features, params):
             # input_values = processor(x, sampling_rate=sr, return_tensors="pt").input_values
             
             # Segment features into (N,C,F,T)
-            features_segmented = segment_nd_features(x, mfcc, features_data, emotion, params['segment_size'])
+            features_segmented = segment_nd_features(
+                x, mfcc, features_data, emotion, params['segment_size'],
+                processor=processor, sampling_rate=sr)
 
             #Collect all the segments
             data_tot.append(features_segmented[1])
@@ -214,7 +219,8 @@ def extract_logdeltaspec(x, sr, params):
     return logspec
 
 
-def segment_nd_features(input_values, mfcc, data, emotion, segment_size):
+def segment_nd_features(input_values, mfcc, data, emotion, segment_size,
+                        processor=None, sampling_rate=16000):
     '''
     Segment features into <segment_size> frames.
     Pad with 0 if data frames < segment_size
@@ -236,7 +242,8 @@ def segment_nd_features(input_values, mfcc, data, emotion, segment_size):
         - segment labels: list of labels for each segments
                     - len(segment labels) == number of segments
     '''
-    segment_size_wav = segment_size * 160
+    samples_per_frame = int(round(sampling_rate * 0.01))
+    segment_size_wav = segment_size * samples_per_frame
     # Transpose data to C, T, F
     
     data = data.transpose(0,2,1)
@@ -253,7 +260,10 @@ def segment_nd_features(input_values, mfcc, data, emotion, segment_size):
     data_tot = []
     sf = 0
     
-    processor = Wav2Vec2Processor.from_pretrained("/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h")
+    if processor is None:
+        processor = Wav2Vec2Processor.from_pretrained(
+            "/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h"
+        )
     
     for i in range(num_segs):
         # The last segment
@@ -297,7 +307,7 @@ def segment_nd_features(input_values, mfcc, data, emotion, segment_size):
         data_tot.append(data_pad)
 
         audio_pad_np = np.array(audio_pad)
-        audio_pad_pt = processor(audio_pad_np, sampling_rate=16000, return_tensors="pt").input_values
+        audio_pad_pt = processor(audio_pad_np, sampling_rate=sampling_rate, return_tensors="pt").input_values
         audio_pad_pt = audio_pad_pt.view(-1)
         audio_pad_pt_np = audio_pad_pt.cpu().detach().numpy()
         audio_tot.append(audio_pad_pt_np)
@@ -348,4 +358,3 @@ if __name__ == '__main__':
     plt.subplot(3,1,3)
     librosa.display.specshow(segment[2])
     plt.show()
-

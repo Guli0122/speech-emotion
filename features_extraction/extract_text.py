@@ -43,6 +43,62 @@ def _get_utterance_id_from_wav_path(wav_path: str) -> str:
     return utt_id
 
 
+def _utterance_metadata_from_wav_path(wav_path: str) -> Dict[str, str]:
+    """Derive IEMOCAP session/conversation/speaker metadata from a wav path."""
+    utt_id = _get_utterance_id_from_wav_path(wav_path)
+    match = re.match(r"Ses(\d{2})[FM]_(.+)_([FM]\d+)$", utt_id)
+    if not match:
+        raise ValueError(f"Unrecognized IEMOCAP utterance id: {utt_id}")
+
+    session_idx = int(match.group(1))
+    session_prefix = utt_id.split("_")[0]
+    conversation_name = match.group(2)
+    speaker_token = match.group(3)
+    return {
+        "utt_id": utt_id,
+        "session_name": f"Session{session_idx}",
+        "conversation_folder": f"{session_prefix}_{conversation_name}",
+        "speaker_letter": speaker_token[0],
+    }
+
+
+def _candidate_transcript_paths(database_dir: str, wav_path: str) -> List[str]:
+    """Return transcript path candidates for common IEMOCAP directory layouts."""
+    meta = _utterance_metadata_from_wav_path(wav_path)
+    session_name = meta["session_name"]
+    conversation_folder = meta["conversation_folder"]
+    speaker_letter = meta["speaker_letter"]
+
+    return [
+        os.path.join(
+            database_dir, session_name, "dialog", "transcriptions",
+            f"{conversation_folder}.txt"
+        ),
+        os.path.join(
+            database_dir, session_name, "sentences", conversation_folder,
+            "transcriptions", f"{conversation_folder}_{speaker_letter}.txt"
+        ),
+        os.path.join(
+            database_dir, session_name, "sentences", "wav", conversation_folder,
+            "transcriptions", f"{conversation_folder}_{speaker_letter}.txt"
+        ),
+    ]
+
+
+def _lookup_transcription(wav_path: str, database_dir: str,
+                          transcript_cache: Dict[str, Dict[str, str]]) -> str:
+    """Find and parse the transcript file for a wav path, then return utterance text."""
+    utt_id = _get_utterance_id_from_wav_path(wav_path)
+    for transcript_path in _candidate_transcript_paths(database_dir, wav_path):
+        if not os.path.exists(transcript_path):
+            continue
+        if transcript_path not in transcript_cache:
+            transcript_cache[transcript_path] = _parse_transcript_file(transcript_path)
+        return transcript_cache[transcript_path].get(utt_id, "")
+
+    return ""
+
+
 class TextFeatureExtractor:
     """
     Extract text features from transcriptions using BERT.
@@ -130,32 +186,20 @@ def extract_text_features_for_speaker(speaker_files: Dict, database_dir: str,
         utt_texts = []
         utt_labels = []
 
-        # Cache parsed transcript files to avoid re-parsing
         transcript_cache = {}
 
         for wav_path, emotion in file_list:
-            parts = wav_path.split(os.sep)
-            session_name = parts[-5]
-            conversation_folder = parts[-3]
-            speaker_letter = parts[-1][7]
-
-            transcript_path = os.path.join(
-                database_dir, session_name, "sentences", conversation_folder,
-                "transcriptions", f"{conversation_folder}_{speaker_letter}.txt"
-            )
-
-            # Parse transcript file (cached per file)
-            if transcript_path not in transcript_cache:
-                transcript_cache[transcript_path] = _parse_transcript_file(transcript_path)
-
-            # Get text for this specific utterance
-            utt_id = _get_utterance_id_from_wav_path(wav_path)
-            transcription = transcript_cache[transcript_path].get(utt_id, "")
+            transcription = _lookup_transcription(wav_path, database_dir, transcript_cache)
 
             utt_texts.append(transcription)
             utt_labels.append(emotion)
 
         if utt_texts:
+            empty_count = sum(1 for text in utt_texts if not text.strip())
+            if empty_count > 0:
+                ratio = empty_count / len(utt_texts) * 100
+                print(f"[WARN] Speaker {speaker_id}: {empty_count}/{len(utt_texts)} empty transcripts ({ratio:.2f}%).")
+
             text_features = text_extractor.extract_batch(utt_texts)
             speaker_text_data[speaker_id] = {
                 'utt_text': utt_texts,

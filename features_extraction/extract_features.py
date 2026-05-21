@@ -21,7 +21,8 @@ def main(args):
             'nfreq'         : args.nfreq,
             'nmel'          : args.nmel,
             'segment_size'  : args.segment_size,
-            'mixnoise'      : args.mixnoise
+            'mixnoise'      : args.mixnoise,
+            'wav2vec2_path' : args.wav2vec2_path
             }
     
     dataset  = args.dataset
@@ -183,6 +184,9 @@ def parse_arguments(argv):
 
     parser.add_argument('--bert_model', type=str, default='/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/bert-base-uncased',
         help='Path to local BERT model directory or HuggingFace model name.')
+    parser.add_argument('--wav2vec2_path', type=str,
+        default='/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h',
+        help='Path to local Wav2Vec2 model directory or HuggingFace model name.')
 
     return parser.parse_args(argv)
 

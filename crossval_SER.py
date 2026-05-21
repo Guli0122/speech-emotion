@@ -64,6 +64,8 @@ for repeat in range(repeat_kfold):
         # Sanity check: val != test
         assert v_id != t_id, f"BUG: val_id == test_id == {v_id}"
 
+        fold_save_label = f'{save_label}_rep{repeat}_val{v_id}_test{t_id}'
+
         argv_list = [
             'train_ser.py',
             features_file,
@@ -77,7 +79,7 @@ for repeat in range(repeat_kfold):
             '--batch_size', batch_size,
             '--lr', lr,
             '--seed', seed,
-            '--save_label', save_label,
+            '--save_label', fold_save_label,
             '--pretrained'
         ]
 
@@ -97,12 +99,10 @@ for repeat in range(repeat_kfold):
                 '--p_drop_text', p_drop_text,
             ])
 
-        train_ser.sys.argv = argv_list
-
-        stat = train_ser.main(parse_arguments(sys.argv[1:]))
+        stat = train_ser.main(parse_arguments(argv_list[1:]))
         all_stat.append(stat)
         try:
-            os.remove(save_label + '.pth')
+            os.remove(fold_save_label + '.pth')
         except FileNotFoundError:
             pass
 
@@ -113,9 +113,9 @@ print("\n" + "=" * 60)
 print("CROSS-VALIDATION RESULTS")
 print("=" * 60)
 for i in range(n_total):
-    print(f"Fold {i:2d}: BestEpoch={all_stat[i][0]:3d} TestLoss={all_stat[i][8]} TestWA={all_stat[i][9]} TestUA={all_stat[i][10]}")
-    total_best_epoch += all_stat[i][0]
-    total_epoch += all_stat[i][1]
+    print(f"Fold {i:2d}: BestEpoch={all_stat[i][1]:3d} TestLoss={all_stat[i][8]} TestWA={all_stat[i][9]} TestUA={all_stat[i][10]}")
+    total_best_epoch += all_stat[i][1]
+    total_epoch += all_stat[i][0]
     total_loss += float(all_stat[i][8])
     total_wa += float(all_stat[i][9])
     total_ua += float(all_stat[i][10])

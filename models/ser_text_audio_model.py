@@ -29,7 +29,7 @@ class AudioSegmentEncoder(nn.Module):
     Input: (spectrogram, MFCC, waveform) triple
     Output: h_seg [batch, 128]
     """
-    def __init__(self, wav2vec2_path=None):
+    def __init__(self, wav2vec2_path=None, freeze_wav2vec2=False):
         super().__init__()
         if wav2vec2_path is None:
             wav2vec2_path = "/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h"
@@ -51,6 +51,9 @@ class AudioSegmentEncoder(nn.Module):
 
         # Wav2Vec 2.0
         self.wav2vec2_model = Wav2Vec2Model.from_pretrained(wav2vec2_path)
+        if freeze_wav2vec2:
+            for param in self.wav2vec2_model.parameters():
+                param.requires_grad = False
         self.post_wav_dropout = nn.Dropout(p=0.1)
         self.post_wav_layer = nn.Linear(768, 128)
 
@@ -98,12 +101,19 @@ class AudioSegmentEncoder(nn.Module):
         # Spec+MFCC -> attention weights for Wav2Vec
         spec_mfcc = torch.cat([audio_spec_p, audio_mfcc_p], dim=-1)
         att_d = self.post_spec_mfcc_att_dropout(spec_mfcc)
-        att_p = F.relu(self.post_spec_mfcc_att_layer(att_d), inplace=False)
-        att_p = att_p.reshape(att_p.shape[0], 1, -1)  # [batch, 1, 149]
+        att_logits = self.post_spec_mfcc_att_layer(att_d)
 
         # Wav2Vec
         wav_hidden = self.wav2vec2_model(seg_audio.to(device)).last_hidden_state
-        audio_wav = torch.matmul(att_p, wav_hidden)
+        if att_logits.shape[-1] != wav_hidden.shape[1]:
+            att_logits = F.interpolate(
+                att_logits.unsqueeze(1),
+                size=wav_hidden.shape[1],
+                mode='linear',
+                align_corners=False
+            ).squeeze(1)
+        att_weights = F.softmax(att_logits, dim=-1).unsqueeze(1)
+        audio_wav = torch.matmul(att_weights, wav_hidden)
         audio_wav = audio_wav.reshape(audio_wav.shape[0], -1)
         audio_wav_d = self.post_wav_dropout(audio_wav)
         audio_wav_p = F.relu(self.post_wav_layer(audio_wav_d), inplace=False)
@@ -212,13 +222,12 @@ class GaussianHead(nn.Module):
 
 class UncertaintyFusion(nn.Module):
     """
-    Sample-level precision-weighted fusion.
-    alpha_a = softmax(-u_a / T)[0], alpha_t = 1 - alpha_a
-    mu_f = alpha_a * mu_a + alpha_t * mu_t
+    Precision-weighted uncertainty fusion.
+    Lower variance gives a modality a larger per-dimension fusion weight.
     """
-    def __init__(self, dim, temperature=1.0):
+    def __init__(self, dim, eps=1e-6):
         super().__init__()
-        self.temperature = temperature
+        self.eps = eps
 
     def forward(self, mu_a, var_a, mu_t, var_t):
         """
@@ -227,18 +236,16 @@ class UncertaintyFusion(nn.Module):
             w_a:  [B, 1] audio weight
             w_t:  [B, 1] text weight
         """
-        # Per-sample average uncertainty
-        u_a = var_a.mean(dim=1)  # [B]
-        u_t = var_t.mean(dim=1)  # [B]
+        precision_a = 1.0 / (var_a + self.eps)
+        precision_t = 1.0 / (var_t + self.eps)
+        precision_sum = precision_a + precision_t + self.eps
 
-        # Softmax over negated uncertainties
-        neg_u = torch.stack([-u_a, -u_t], dim=1) / self.temperature  # [B, 2]
-        weights = F.softmax(neg_u, dim=1)  # [B, 2]
-        w_a = weights[:, 0:1]  # [B, 1]
-        w_t = weights[:, 1:2]  # [B, 1]
+        weight_a_vec = precision_a / precision_sum
+        weight_t_vec = precision_t / precision_sum
+        mu_f = weight_a_vec * mu_a + weight_t_vec * mu_t
 
-        # Weighted fusion
-        mu_f = w_a * mu_a + w_t * mu_t  # [B, D]
+        w_a = weight_a_vec.mean(dim=1, keepdim=True)
+        w_t = weight_t_vec.mean(dim=1, keepdim=True)
 
         return mu_f, w_a, w_t
 
@@ -259,17 +266,19 @@ class TextAudioSERModel(nn.Module):
                  hidden_dim=128,
                  align_dim=128,
                  clip_temperature=0.07,
-                 kl_weight=1e-5):
+                 freeze_wav2vec2=False):
         super().__init__()
 
         if wav2vec2_path is None:
             wav2vec2_path = "/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h"
 
         self.hidden_dim = hidden_dim
-        self.kl_weight = kl_weight
 
         # --- Audio ---
-        self.audio_encoder = AudioSegmentEncoder(wav2vec2_path=wav2vec2_path)
+        self.audio_encoder = AudioSegmentEncoder(
+            wav2vec2_path=wav2vec2_path,
+            freeze_wav2vec2=freeze_wav2vec2
+        )
         self.audio_pool = AttentionPooling(dim=hidden_dim)
 
         # --- Text ---
@@ -308,7 +317,8 @@ class TextAudioSERModel(nn.Module):
 
     def forward(self, seg_spec, seg_mfcc, seg_audio, seg_mask, text_features,
                 return_clip=False, return_contrastive=False,
-                drop_audio=False, drop_text=False):
+                drop_audio=False, drop_text=False,
+                p_drop_audio=0.0, p_drop_text=0.0):
         """
         Args:
             seg_spec:      [B, K_max, C, F, T]
@@ -318,6 +328,7 @@ class TextAudioSERModel(nn.Module):
             text_features: [B, 768]
             drop_audio: if True, zero out audio for modality dropout
             drop_text:  if True, zero out text for modality dropout
+            p_drop_audio/text: per-sample modality dropout probabilities
         """
         B, K_max = seg_spec.shape[0], seg_spec.shape[1]
         device = seg_spec.device
@@ -358,6 +369,14 @@ class TextAudioSERModel(nn.Module):
         h_t = self.text_encoder(text_features)  # [B, D]
 
         # ===================== Modality Dropout =====================
+        if self.training and (p_drop_audio > 0.0 or p_drop_text > 0.0):
+            audio_keep = (torch.rand(B, 1, device=device) >= p_drop_audio).to(h_a.dtype)
+            text_keep = (torch.rand(B, 1, device=device) >= p_drop_text).to(h_t.dtype)
+            both_dropped = (audio_keep == 0) & (text_keep == 0)
+            text_keep = torch.where(both_dropped, torch.ones_like(text_keep), text_keep)
+            h_a = h_a * audio_keep
+            h_t = h_t * text_keep
+
         if drop_audio:
             h_a = torch.zeros_like(h_a)
         if drop_text:
@@ -391,10 +410,9 @@ class TextAudioSERModel(nn.Module):
         # ===================== KL Regularization =====================
         kl_loss = torch.tensor(0.0, device=device)
         if self.training:
-            # Light KL: N(mu, var) vs N(0, 1)
             kl_a = 0.5 * (var_a + mu_a.pow(2) - var_a.log() - 1).mean()
             kl_t = 0.5 * (var_t + mu_t.pow(2) - var_t.log() - 1).mean()
-            kl_loss = self.kl_weight * (kl_a + kl_t)
+            kl_loss = kl_a + kl_t
 
         output = {
             'M': logits_fusion,           # Main fusion output

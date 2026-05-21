@@ -79,7 +79,7 @@ class Ser_Model(nn.Module):
         #+ audio_spec_mfcc_att_2 = F.softmax(audio_spec_mfcc_att_1, dim=2)
 
         # wav2vec 2.0
-        audio_wav = self.wav2vec2_model(audio_wav.cuda()).last_hidden_state # [batch, 149, 768]
+        audio_wav = self.wav2vec2_model(audio_wav).last_hidden_state # [batch, 149, 768]
         audio_wav = torch.matmul(audio_spec_mfcc_att_p, audio_wav) # [batch, 1, 768]
         audio_wav = audio_wav.reshape(audio_wav.shape[0], -1) # [batch, 768]
         #audio_wav = torch.mean(audio_wav, dim=1)
@@ -189,7 +189,7 @@ class Ser_Model_MultiModal(nn.Module):
         audio_spec_mfcc_att_p = audio_spec_mfcc_att_p.reshape(audio_spec_mfcc_att_p.shape[0], 1, -1)
 
         # Wav2Vec
-        audio_wav = self.wav2vec2_model(audio_wav.cuda()).last_hidden_state
+        audio_wav = self.wav2vec2_model(audio_wav).last_hidden_state
         audio_wav = torch.matmul(audio_spec_mfcc_att_p, audio_wav)
         audio_wav = audio_wav.reshape(audio_wav.shape[0], -1)
         audio_wav_d = self.post_wav_dropout(audio_wav)
