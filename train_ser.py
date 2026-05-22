@@ -5,7 +5,7 @@ from data_utils import SERDataset, text_audio_collate_fn, build_text_audio_datas
 from data_utils import TrainDataset, TestDataset
 import torch
 import numpy as np
-from models.ser_model import Ser_Model, Ser_Model_MultiModal
+from models.ser_model import Ser_Model, Ser_Model_MultiModal, Ser_Model_A5Full
 from models.ser_text_audio_model import TextAudioSERModel
 import torch.nn as nn
 import torch.optim as optim
@@ -26,6 +26,7 @@ def main(args):
         'test_id': args.test_id,
         'num_epochs': args.num_epochs,
         'early_stop': args.early_stop,
+        'min_epochs': args.min_epochs,
         'batch_size': args.batch_size,
         'lr': args.lr,
         'random_seed': args.seed,
@@ -45,6 +46,7 @@ def main(args):
         'beta_text': args.beta_text,
         'beta_seg': args.beta_seg,
         'lambda_kl': args.lambda_kl,
+        'clip_temperature': args.clip_temperature,
         'p_drop_audio': args.p_drop_audio,
         'p_drop_text': args.p_drop_text,
         'max_seg_per_utt': args.max_seg_per_utt,
@@ -65,14 +67,14 @@ def main(args):
     with open(args.features_file, "rb") as fin:
         features_data = pickle.load(fin)
 
-    if params['use_text_model']:
-        train_stat = train_tau_ca_mser(features_data, params, save_label=args.save_label)
-    else:
-        ser_dataset = SERDataset(features_data,
-                                  val_speaker_id=args.val_id,
-                                  test_speaker_id=args.test_id,
-                                  oversample=args.oversampling)
-        train_stat = train(ser_dataset, params, save_label=args.save_label)
+    # Keep the original CA-MSER segment-level training and utterance-level
+    # aggregation as the experimental basis. When --use_text_model is set, the
+    # A5 Full model consumes the text features expanded to segments by SERDataset.
+    ser_dataset = SERDataset(features_data,
+                              val_speaker_id=args.val_id,
+                              test_speaker_id=args.test_id,
+                              oversample=args.oversampling)
+    train_stat = train(ser_dataset, params, save_label=args.save_label)
 
     return train_stat
 
@@ -88,6 +90,8 @@ def parse_arguments(argv):
     parser.add_argument('--test_id', type=str, default='1M')
     parser.add_argument('--num_epochs', type=int, default=100)
     parser.add_argument('--early_stop', type=int, default=8)
+    parser.add_argument('--min_epochs', type=int, default=20,
+        help='Minimum epochs before early stopping is allowed.')
     parser.add_argument('--batch_size', type=int, default=32)
     parser.add_argument('--lr', type=float, default=0.0001)
     parser.add_argument('--seed', type=int, default=100)
@@ -100,9 +104,9 @@ def parse_arguments(argv):
     parser.add_argument('--contrastive_weight', type=float, default=0.1)
     parser.add_argument('--wav2vec2_path', type=str, default=None)
 
-    # TAU-CA-MSER parameters
+    # A5Full parameters
     parser.add_argument('--use_text_model', action='store_true',
-        help='Use TAU-CA-MSER utterance-level multimodal model')
+        help='Use the original-protocol A5Full audio-text model.')
     parser.add_argument('--text_model_name', type=str,
         default='/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/bert-base-uncased')
     parser.add_argument('--text_version', type=str, default='clean')
@@ -111,10 +115,11 @@ def parse_arguments(argv):
     parser.add_argument('--beta_text', type=float, default=0.2)
     parser.add_argument('--beta_seg', type=float, default=0.1)
     parser.add_argument('--lambda_kl', type=float, default=0.0001)
+    parser.add_argument('--clip_temperature', type=float, default=0.07)
     parser.add_argument('--p_drop_audio', type=float, default=0.1)
     parser.add_argument('--p_drop_text', type=float, default=0.1)
     parser.add_argument('--max_seg_per_utt', type=int, default=8,
-        help='Maximum audio segments per utterance during TAU training. Val/test use all segments.')
+        help='Legacy utterance-level A5 option; not used by the original-protocol A5Full path.')
     parser.add_argument('--freeze_wav2vec2', action='store_true',
         help='Freeze Wav2Vec2 parameters in the A5 full model.')
 
@@ -293,7 +298,7 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
               f"W_a: {total_w_a/len(train_loader):.3f} W_t: {total_w_t/len(train_loader):.3f} "
               f"ValLoss: {val_loss/len(val_loader):.4f} Val WA: {val_wa:.2f} UA: {val_ua:.2f} | Best: {best_epoch+1}")
 
-        if epoch - best_epoch >= params['early_stop'] and epoch > 5:
+        if (epoch + 1) >= params.get('min_epochs', 20) and epoch - best_epoch >= params['early_stop']:
             break
 
     # Test
@@ -344,7 +349,7 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
 # =============================================================================
 
 def test(mode, params, model, criterion_ce, test_dataset, batch_size, device,
-         return_matrix=False, multimodal=False):
+         return_matrix=False, multimodal=False, a5full=False):
     total_loss = 0
     test_preds_segs = []
     test_loader = torch.utils.data.DataLoader(
@@ -359,7 +364,11 @@ def test(mode, params, model, criterion_ce, test_dataset, batch_size, device,
             test_data_audio_batch = test_batch['seg_audio'].to(device)
             test_labels_batch = test_batch['seg_label'].to(device, dtype=torch.long)
 
-            if multimodal:
+            if a5full:
+                test_data_text_batch = test_batch['seg_text'].to(device).float()
+                test_outputs = model(test_data_spec_batch, test_data_mfcc_batch,
+                                     test_data_audio_batch, test_data_text_batch)
+            elif multimodal:
                 test_data_text_batch = test_batch['seg_text'].to(device)
                 test_outputs = model(test_data_spec_batch, test_data_mfcc_batch,
                                      test_data_audio_batch, test_data_text_batch)
@@ -401,11 +410,20 @@ def train(dataset, params, save_label='default'):
         print("gpu name: CPU")
 
     device = torch.device("cuda:0") if params['use_gpu'] == 1 and torch.cuda.is_available() else torch.device("cpu")
-    multimodal = params.get('multimodal', False)
+    a5full = params.get('use_text_model', False)
+    multimodal = params.get('multimodal', False) and not a5full
     contrastive_weight = params.get('contrastive_weight', 0.1)
     wav2vec2_path = params.get('wav2vec2_path')
 
-    if multimodal:
+    if a5full:
+        model_kwargs = {
+            'temperature': params.get('clip_temperature', 0.07),
+            'freeze_wav2vec2': params.get('freeze_wav2vec2', False),
+        }
+        if wav2vec2_path:
+            model_kwargs['wav2vec2_path'] = wav2vec2_path
+        model = Ser_Model_A5Full(**model_kwargs).to(device)
+    elif multimodal:
         model = Ser_Model_MultiModal(wav2vec2_path=wav2vec2_path).to(device) if wav2vec2_path else Ser_Model_MultiModal().to(device)
     else:
         model = Ser_Model().to(device)
@@ -424,6 +442,10 @@ def train(dataset, params, save_label='default'):
 
     for epoch in range(params['num_epochs']):
         total_loss = 0
+        total_clip = 0
+        total_kl = 0
+        total_w_a = 0
+        total_w_t = 0
         train_preds = []
         model.train()
         with tqdm(train_loader) as td:
@@ -434,7 +456,28 @@ def train(dataset, params, save_label='default'):
                 train_data_audio_batch = train_batch['seg_audio'].to(device)
                 train_labels_batch = train_batch['seg_label'].to(device, dtype=torch.long)
 
-                if multimodal:
+                if a5full:
+                    train_data_text_batch = train_batch['seg_text'].to(device).float()
+                    utt_ids = train_batch.get('seg_utt_id')
+                    positive_mask = None
+                    if utt_ids is not None:
+                        utt_ids = utt_ids.to(device)
+                        positive_mask = utt_ids.unsqueeze(0).eq(utt_ids.unsqueeze(1))
+
+                    outputs = model(train_data_spec_batch, train_data_mfcc_batch,
+                                    train_data_audio_batch, train_data_text_batch,
+                                    return_contrastive=True,
+                                    positive_mask=positive_mask)
+                    train_loss = (criterion_ce(outputs['M'], train_labels_batch) +
+                                  params.get('lambda_clip', 0.1) * outputs['contrastive_loss'] +
+                                  params.get('beta_audio', 0.2) * criterion_ce(outputs['A'], train_labels_batch) +
+                                  params.get('beta_text', 0.2) * criterion_ce(outputs['T'], train_labels_batch) +
+                                  params.get('lambda_kl', 0.0001) * outputs['kl_loss'])
+                    total_clip += outputs['contrastive_loss'].item()
+                    total_kl += outputs['kl_loss'].item()
+                    total_w_a += outputs['weight_a'].mean().item()
+                    total_w_t += outputs['weight_t'].mean().item()
+                elif multimodal:
                     train_data_text_batch = train_batch['seg_text'].to(device)
                     outputs = model(train_data_spec_batch, train_data_mfcc_batch,
                                     train_data_audio_batch, train_data_text_batch,
@@ -460,7 +503,8 @@ def train(dataset, params, save_label='default'):
 
         with torch.no_grad():
             val_result = test('VAL', params, model, criterion_ce, val_dataset,
-                              batch_size=64, device=device, multimodal=multimodal)
+                              batch_size=64, device=device, multimodal=multimodal,
+                              a5full=a5full)
             val_loss, val_wa, val_ua = val_result[0], val_result[1], val_result[2]
 
             if val_wa + val_ua > best_val_acc:
@@ -468,17 +512,23 @@ def train(dataset, params, save_label='default'):
                 best_epoch = epoch
                 torch.save(model.state_dict(), save_path)
 
-        print(f"Epoch {epoch+1} | Loss: {total_loss/len(train_loader):.4f} - "
-              f"Val WA: {val_wa:.2f} UA: {val_ua:.2f} | Best: {best_epoch+1}")
+        if a5full:
+            print(f"Epoch {epoch+1} | Loss: {total_loss/len(train_loader):.4f} "
+                  f"Cont: {total_clip/len(train_loader):.4f} KL: {total_kl/len(train_loader):.4f} "
+                  f"W_a: {total_w_a/len(train_loader):.3f} W_t: {total_w_t/len(train_loader):.3f} - "
+                  f"Val WA: {val_wa:.2f} UA: {val_ua:.2f} | Best: {best_epoch+1}")
+        else:
+            print(f"Epoch {epoch+1} | Loss: {total_loss/len(train_loader):.4f} - "
+                  f"Val WA: {val_wa:.2f} UA: {val_ua:.2f} | Best: {best_epoch+1}")
 
-        if epoch - best_epoch >= params['early_stop'] and epoch > 5:
+        if (epoch + 1) >= params.get('min_epochs', 20) and epoch - best_epoch >= params['early_stop']:
             break
 
     with torch.no_grad():
         model.load_state_dict(torch.load(save_path, map_location=device))
         test_result, conf = test('TEST', params, model, criterion_ce, test_dataset,
                                   batch_size=64, device=device, return_matrix=True,
-                                  multimodal=multimodal)
+                                  multimodal=multimodal, a5full=a5full)
         print("*" * 40)
         print(f"RESULTS: Loss:{test_result[0]:.4f} WA:{test_result[1]:.2f} UA:{test_result[2]:.2f}")
         print(f"Confusion matrix:\n{conf[1]}")

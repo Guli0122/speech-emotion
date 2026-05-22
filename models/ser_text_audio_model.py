@@ -368,7 +368,24 @@ class TextAudioSERModel(nn.Module):
         # ===================== Text Encoding =====================
         h_t = self.text_encoder(text_features)  # [B, D]
 
+        # CLIP alignment and auxiliary classifiers should see complete modalities.
+        h_a_full = h_a
+        h_t_full = h_t
+
+        # ===================== CLIP Alignment =====================
+        z_a = F.normalize(self.align_audio(h_a_full), p=2, dim=1)  # [B, align_dim]
+        z_t = F.normalize(self.align_text(h_t_full), p=2, dim=1)  # [B, align_dim]
+
+        clip_loss = torch.tensor(0.0, device=device)
+        if return_clip and B > 1:
+            sim = torch.matmul(z_a, z_t.T) / self.clip_temperature  # [B, B]
+            loss_a2t = F.cross_entropy(sim, torch.arange(B, device=device))
+            loss_t2a = F.cross_entropy(sim.T, torch.arange(B, device=device))
+            clip_loss = 0.5 * (loss_a2t + loss_t2a)
+
         # ===================== Modality Dropout =====================
+        audio_keep = None
+        text_keep = None
         if self.training and (p_drop_audio > 0.0 or p_drop_text > 0.0):
             audio_keep = (torch.rand(B, 1, device=device) >= p_drop_audio).to(h_a.dtype)
             text_keep = (torch.rand(B, 1, device=device) >= p_drop_text).to(h_t.dtype)
@@ -382,30 +399,23 @@ class TextAudioSERModel(nn.Module):
         if drop_text:
             h_t = torch.zeros_like(h_t)
 
-        # ===================== CLIP Alignment =====================
-        z_a = F.normalize(self.align_audio(h_a), p=2, dim=1)  # [B, align_dim]
-        z_t = F.normalize(self.align_text(h_t), p=2, dim=1)  # [B, align_dim]
-
-        clip_loss = torch.tensor(0.0, device=device)
-        if return_clip and B > 1:
-            sim = torch.matmul(z_a, z_t.T) / self.clip_temperature  # [B, B]
-            # Audio-to-text
-            loss_a2t = F.cross_entropy(sim, torch.arange(B, device=device))
-            # Text-to-audio
-            loss_t2a = F.cross_entropy(sim.T, torch.arange(B, device=device))
-            clip_loss = 0.5 * (loss_a2t + loss_t2a)
-
         # ===================== Gaussian Projection =====================
         mu_a, var_a = self.gaussian_audio(h_a)  # [B, D], [B, D]
         mu_t, var_t = self.gaussian_text(h_t)  # [B, D], [B, D]
+        if audio_keep is not None:
+            mu_a = mu_a * audio_keep
+            var_a = torch.where(audio_keep == 0, torch.full_like(var_a, 10.0), var_a)
+        if text_keep is not None:
+            mu_t = mu_t * text_keep
+            var_t = torch.where(text_keep == 0, torch.full_like(var_t, 10.0), var_t)
 
         # ===================== Uncertainty Fusion =====================
         mu_f, w_a, w_t = self.fusion(mu_a, var_a, mu_t, var_t)  # [B, D], [B,1], [B,1]
 
         # ===================== Classification =====================
         logits_fusion = self.classifier_fusion(mu_f)
-        logits_audio_utt = self.classifier_audio_utt(mu_a)
-        logits_text = self.classifier_text(mu_t)
+        logits_audio_utt = self.classifier_audio_utt(h_a_full)
+        logits_text = self.classifier_text(h_t_full)
 
         # ===================== KL Regularization =====================
         kl_loss = torch.tensor(0.0, device=device)

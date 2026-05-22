@@ -36,6 +36,7 @@ class TrainDataset(torch.utils.data.Dataset):
         self.data_mfcc = data['seg_mfcc']
         self.data_audio = data['seg_audio']
         self.data_text = data.get('seg_text')  # Text features [N, 768]
+        self.seg_utt_id = data.get('seg_utt_id')
         self.seg_label = data['seg_label']
         # self.target = target
         self.n_samples = len(self.seg_label)
@@ -52,6 +53,8 @@ class TrainDataset(torch.utils.data.Dataset):
             'seg_text': self.data_text[index] if self.data_text is not None else np.zeros(768),
             'seg_label': self.seg_label[index]
             }
+        if self.seg_utt_id is not None:
+            sample['seg_utt_id'] = int(self.seg_utt_id[index])
         return sample
         
     def get_preds(self, preds):
@@ -147,6 +150,7 @@ class TestDataset(torch.utils.data.Dataset):
         self.data_mfcc = data['seg_mfcc']
         self.data_audio = data['seg_audio']
         self.data_text = data.get('seg_text')  # Text features [N, 768]
+        self.seg_utt_id = data.get('seg_utt_id')
         # self.utter_label = data['utter_label']
         # self.seg_label = data['seg_label']
         # self.seg_num = data['seg_num']
@@ -172,6 +176,8 @@ class TestDataset(torch.utils.data.Dataset):
             #'utter_label': self.actual_target[index],
             #'seg_num': self.num_segs[index]
             }
+        if self.seg_utt_id is not None:
+            sample['seg_utt_id'] = int(self.seg_utt_id[index])
         return sample
         # return self.data[index], self.target[index]
 
@@ -327,6 +333,8 @@ class SERDataset:
         #get training spectrograms
         train_spec_data, train_mfcc_data, train_audio_data, train_seg_labels, train_labels = None, None, None, None, None
         train_text_data = None
+        train_seg_utt_ids = None
+        train_utt_offset = 0
         for speaker_id in features_data.keys():
             if speaker_id in [val_speaker_id, test_speaker_id]:
                 continue
@@ -358,6 +366,17 @@ class SERDataset:
                                                features_data[speaker_id]['utter_label'].astype(np.int64)),
                                                axis=0)
 
+            speaker_seg_nums = np.asarray(features_data[speaker_id]['seg_num'], dtype=np.int64)
+            speaker_seg_utt_ids = np.repeat(
+                np.arange(len(speaker_seg_nums), dtype=np.int64) + train_utt_offset,
+                speaker_seg_nums
+            )
+            if train_seg_utt_ids is None:
+                train_seg_utt_ids = speaker_seg_utt_ids
+            else:
+                train_seg_utt_ids = np.concatenate((train_seg_utt_ids, speaker_seg_utt_ids), axis=0)
+            train_utt_offset += len(speaker_seg_nums)
+
             #Concatenate text features (expand utterance-level to segment-level)
             if 'text_features' in features_data[speaker_id]:
                 seg_text = expand_text_features_to_segments(
@@ -375,6 +394,7 @@ class SERDataset:
         self.train_seg_labels = train_seg_labels
         self.train_labels    = train_labels
         self.train_text_data = train_text_data
+        self.train_seg_utt_ids = train_seg_utt_ids
         self.num_classes     = num_classes
         
         #get validation spectrograms
@@ -384,6 +404,10 @@ class SERDataset:
         self.val_seg_labels = features_data[val_speaker_id]['seg_label'].astype(np.int64)
         self.val_labels     = features_data[val_speaker_id]['utter_label'].astype(np.int64)
         self.val_num_segs   = features_data[val_speaker_id]['seg_num']
+        self.val_seg_utt_ids = np.repeat(
+            np.arange(len(self.val_num_segs), dtype=np.int64),
+            np.asarray(self.val_num_segs, dtype=np.int64)
+        )
         if 'text_features' in features_data[val_speaker_id]:
             self.val_text_data = expand_text_features_to_segments(
                 features_data[val_speaker_id]['text_features'],
@@ -399,6 +423,10 @@ class SERDataset:
         self.test_seg_labels = features_data[test_speaker_id]['seg_label'].astype(np.int64)
         self.test_labels     = features_data[test_speaker_id]['utter_label'].astype(np.int64)
         self.test_num_segs   = features_data[test_speaker_id]['seg_num']
+        self.test_seg_utt_ids = np.repeat(
+            np.arange(len(self.test_num_segs), dtype=np.int64),
+            np.asarray(self.test_num_segs, dtype=np.int64)
+        )
         if 'text_features' in features_data[test_speaker_id]:
             self.test_text_data = expand_text_features_to_segments(
                 features_data[test_speaker_id]['text_features'],
@@ -452,6 +480,7 @@ class SERDataset:
         self.train_data["seg_audio"] = self.train_audio_data
         self.train_data["seg_label"] = self.train_seg_labels
         self.train_data["seg_text"] = self.train_text_data if self.train_text_data is not None else np.zeros((len(self.train_seg_labels), 768))
+        self.train_data["seg_utt_id"] = self.train_seg_utt_ids
         # self.train_data["utter_label"] = self.train_labels
 
         #self.val_data = self.val_spec_data, self.val_mfcc_data
@@ -460,6 +489,7 @@ class SERDataset:
         self.val_data["seg_mfcc"] = self.val_mfcc_data
         self.val_data["seg_audio"] = self.val_audio_data
         self.val_data["seg_text"] = self.val_text_data
+        self.val_data["seg_utt_id"] = self.val_seg_utt_ids
         self.val_data["seg_label"] = self.val_seg_labels
         self.val_data["utter_label"] = self.val_labels
         self.val_data["seg_num"] = self.val_num_segs
@@ -470,6 +500,7 @@ class SERDataset:
         self.test_data["seg_mfcc"] = self.test_mfcc_data
         self.test_data["seg_audio"] = self.test_audio_data
         self.test_data["seg_text"] = self.test_text_data
+        self.test_data["seg_utt_id"] = self.test_seg_utt_ids
         self.test_data["seg_label"] = self.test_seg_labels
         self.test_data["utter_label"] = self.test_labels
         self.test_data["seg_num"] = self.test_num_segs
@@ -482,6 +513,9 @@ class SERDataset:
         assert self.val_labels.shape[0] == self.val_num_segs.shape[0]
         assert test_spec_data_shape[0] == self.test_seg_labels.shape[0] == sum(self.test_num_segs)
         assert self.test_labels.shape[0] == self.test_num_segs.shape[0]
+        assert self.train_seg_utt_ids.shape[0] == self.train_seg_labels.shape[0]
+        assert self.val_seg_utt_ids.shape[0] == self.val_seg_labels.shape[0]
+        assert self.test_seg_utt_ids.shape[0] == self.test_seg_labels.shape[0]
         
             
         print('\n<<DATASET>>\n')
@@ -760,6 +794,26 @@ def _prepare_tau_split_data(split_data, scalers):
     return prepared
 
 
+def _report_text_quality(split_name, split_data):
+    """Print lightweight diagnostics for utterance-level text features."""
+    texts = split_data.get('utt_text', [])
+    if texts:
+        empty_count = sum(1 for text in texts if not str(text).strip())
+        empty_ratio = empty_count / len(texts) * 100
+    else:
+        empty_count = 0
+        empty_ratio = 100.0
+
+    text_features = split_data.get('text_features')
+    if text_features is not None and len(text_features) > 1:
+        mean_std = float(np.asarray(text_features).std(axis=0).mean())
+    else:
+        mean_std = 0.0
+
+    print(f"[TEXT] {split_name}: empty={empty_count}/{len(texts)} "
+          f"({empty_ratio:.2f}%), feature_mean_std={mean_std:.6f}")
+
+
 def build_text_audio_datasets(features_data, train_speaker_ids, val_speaker_id,
                               test_speaker_id, max_train_seg_per_utt=8,
                               text_dim=768):
@@ -767,6 +821,10 @@ def build_text_audio_datasets(features_data, train_speaker_ids, val_speaker_id,
     train_data = _merge_speaker_data(features_data, train_speaker_ids, text_dim=text_dim)
     val_data = _merge_speaker_data(features_data, [val_speaker_id], text_dim=text_dim)
     test_data = _merge_speaker_data(features_data, [test_speaker_id], text_dim=text_dim)
+
+    _report_text_quality('train', train_data)
+    _report_text_quality('val', val_data)
+    _report_text_quality('test', test_data)
 
     scalers = _fit_spec_scalers(train_data['seg_spec'].astype(np.float32))
     train_data = _prepare_tau_split_data(train_data, scalers)

@@ -230,3 +230,199 @@ class Ser_Model_MultiModal(nn.Module):
             output['contrastive_loss'] = cont_loss
 
         return output
+
+
+class GaussianHead(nn.Module):
+    """Project a deterministic feature into a diagonal Gaussian."""
+
+    def __init__(self, input_dim=128, output_dim=128, var_min=1e-4, var_max=10.0):
+        super(GaussianHead, self).__init__()
+        self.mu_head = nn.Linear(input_dim, output_dim)
+        self.var_head = nn.Linear(input_dim, output_dim)
+        self.var_min = var_min
+        self.var_max = var_max
+
+    def forward(self, x):
+        mu = self.mu_head(x)
+        var = F.softplus(self.var_head(x)) + self.var_min
+        var = torch.clamp(var, min=self.var_min, max=self.var_max)
+        return mu, var
+
+
+class PrecisionFusion(nn.Module):
+    """Uncertainty-aware precision-weighted fusion."""
+
+    def __init__(self, eps=1e-6):
+        super(PrecisionFusion, self).__init__()
+        self.eps = eps
+
+    def forward(self, mu_audio, var_audio, mu_text, var_text):
+        precision_audio = 1.0 / (var_audio + self.eps)
+        precision_text = 1.0 / (var_text + self.eps)
+        precision_sum = precision_audio + precision_text + self.eps
+
+        weight_audio = precision_audio / precision_sum
+        weight_text = precision_text / precision_sum
+        fused = weight_audio * mu_audio + weight_text * mu_text
+
+        return fused, weight_audio.mean(dim=1, keepdim=True), weight_text.mean(dim=1, keepdim=True)
+
+
+class Ser_Model_A5Full(nn.Module):
+    """
+    A5 Full model built on top of the original CA-MSER segment-level pipeline.
+
+    The audio branch is intentionally kept close to the original Ser_Model:
+    spectrogram CNN, MFCC BiLSTM, Wav2Vec2 with spec-MFCC attention, and the
+    original segment-level audio classifier. Text features are pre-extracted
+    BERT [CLS] embeddings stored in the pkl file and expanded to segments by
+    data_utils.SERDataset.
+    """
+
+    def __init__(self,
+                 wav2vec2_path="/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h",
+                 text_dim=768,
+                 hidden_dim=128,
+                 num_classes=4,
+                 temperature=0.07,
+                 freeze_wav2vec2=False):
+        super(Ser_Model_A5Full, self).__init__()
+
+        self.hidden_dim = hidden_dim
+
+        # === Original CA-MSER audio branches ===
+        self.alexnet_model = SER_AlexNet(num_classes=num_classes, in_ch=3, pretrained=True)
+
+        self.post_spec_dropout = nn.Dropout(p=0.1)
+        self.post_spec_layer = nn.Linear(9216, hidden_dim)
+
+        self.lstm_mfcc = nn.LSTM(input_size=40, hidden_size=256, num_layers=2,
+                                  batch_first=True, dropout=0.5, bidirectional=True)
+        self.post_mfcc_dropout = nn.Dropout(p=0.1)
+        self.post_mfcc_layer = nn.Linear(153600, hidden_dim)
+
+        self.post_spec_mfcc_att_dropout = nn.Dropout(p=0.1)
+        self.post_spec_mfcc_att_layer = nn.Linear(hidden_dim * 2, 149)
+
+        self.wav2vec2_model = Wav2Vec2Model.from_pretrained(wav2vec2_path)
+        if freeze_wav2vec2:
+            for param in self.wav2vec2_model.parameters():
+                param.requires_grad = False
+
+        self.post_wav_dropout = nn.Dropout(p=0.1)
+        self.post_wav_layer = nn.Linear(768, hidden_dim)
+
+        self.post_att_dropout = nn.Dropout(p=0.1)
+        self.post_att_layer_1 = nn.Linear(hidden_dim * 3, hidden_dim)
+        self.post_att_layer_2 = nn.Linear(hidden_dim, hidden_dim)
+        self.post_att_layer_3 = nn.Linear(hidden_dim, num_classes)
+
+        # === Text and cross-modal heads ===
+        self.text_encoder = TextEncoder(input_dim=text_dim, hidden_dim=256, output_dim=hidden_dim)
+        self.audio_projector = ProjectionHead(input_dim=hidden_dim, hidden_dim=hidden_dim, output_dim=hidden_dim)
+        self.text_projector = ProjectionHead(input_dim=hidden_dim, hidden_dim=hidden_dim, output_dim=hidden_dim)
+        self.contrastive_loss = CrossModalContrastiveLoss(temperature=temperature)
+
+        # === Uncertainty-aware fusion ===
+        self.audio_gaussian = GaussianHead(input_dim=hidden_dim, output_dim=hidden_dim)
+        self.text_gaussian = GaussianHead(input_dim=hidden_dim, output_dim=hidden_dim)
+        self.precision_fusion = PrecisionFusion()
+
+        self.text_classifier = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, num_classes)
+        )
+        self.fusion_classifier = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, num_classes)
+        )
+
+    def encode_audio(self, audio_spec, audio_mfcc, audio_wav):
+        audio_mfcc = F.normalize(audio_mfcc, p=2, dim=2)
+
+        audio_spec, _ = self.alexnet_model(audio_spec)
+        audio_spec = audio_spec.reshape(audio_spec.shape[0], audio_spec.shape[1], -1)
+        audio_spec = torch.flatten(audio_spec, 1)
+        audio_spec = self.post_spec_dropout(audio_spec)
+        audio_spec_p = F.relu(self.post_spec_layer(audio_spec), inplace=False)
+
+        audio_mfcc, _ = self.lstm_mfcc(audio_mfcc)
+        audio_mfcc = torch.flatten(audio_mfcc, 1)
+        audio_mfcc = self.post_mfcc_dropout(audio_mfcc)
+        audio_mfcc_p = F.relu(self.post_mfcc_layer(audio_mfcc), inplace=False)
+
+        spec_mfcc = torch.cat([audio_spec_p, audio_mfcc_p], dim=-1)
+        audio_spec_mfcc_att = self.post_spec_mfcc_att_dropout(spec_mfcc)
+        audio_spec_mfcc_att = F.relu(self.post_spec_mfcc_att_layer(audio_spec_mfcc_att), inplace=False)
+
+        audio_wav_hidden = self.wav2vec2_model(audio_wav).last_hidden_state
+        if audio_spec_mfcc_att.shape[-1] != audio_wav_hidden.shape[1]:
+            audio_spec_mfcc_att = F.interpolate(
+                audio_spec_mfcc_att.unsqueeze(1),
+                size=audio_wav_hidden.shape[1],
+                mode='linear',
+                align_corners=False
+            ).squeeze(1)
+        audio_spec_mfcc_att = audio_spec_mfcc_att.reshape(audio_spec_mfcc_att.shape[0], 1, -1)
+
+        audio_wav_p = torch.matmul(audio_spec_mfcc_att, audio_wav_hidden)
+        audio_wav_p = audio_wav_p.reshape(audio_wav_p.shape[0], -1)
+        audio_wav_p = self.post_wav_dropout(audio_wav_p)
+        audio_wav_p = F.relu(self.post_wav_layer(audio_wav_p), inplace=False)
+
+        audio_att = torch.cat([audio_spec_p, audio_mfcc_p, audio_wav_p], dim=-1)
+        audio_att = self.post_att_dropout(audio_att)
+        audio_att_1 = F.relu(self.post_att_layer_1(audio_att), inplace=False)
+        audio_att_1 = self.post_att_dropout(audio_att_1)
+        audio_repr = F.relu(self.post_att_layer_2(audio_att_1), inplace=False)
+        audio_logits = self.post_att_layer_3(audio_repr)
+
+        return audio_spec_p, audio_mfcc_p, audio_wav_p, audio_repr, audio_logits
+
+    def forward(self, audio_spec, audio_mfcc, audio_wav, text_features,
+                return_contrastive=False, positive_mask=None):
+        audio_spec_p, audio_mfcc_p, audio_wav_p, audio_repr, audio_logits = self.encode_audio(
+            audio_spec, audio_mfcc, audio_wav)
+
+        text_repr = self.text_encoder(text_features)
+        text_logits = self.text_classifier(text_repr)
+
+        mu_audio, var_audio = self.audio_gaussian(audio_repr)
+        mu_text, var_text = self.text_gaussian(text_repr)
+        fused_repr, weight_audio, weight_text = self.precision_fusion(
+            mu_audio, var_audio, mu_text, var_text)
+        fusion_logits = self.fusion_classifier(fused_repr)
+
+        audio_proj = self.audio_projector(audio_repr)
+        text_proj = self.text_projector(text_repr)
+
+        cont_loss = audio_repr.new_tensor(0.0)
+        if return_contrastive:
+            cont_loss = self.contrastive_loss(audio_proj, text_proj, positive_mask)
+
+        kl_audio = 0.5 * (var_audio + mu_audio.pow(2) - var_audio.log() - 1).mean()
+        kl_text = 0.5 * (var_text + mu_text.pow(2) - var_text.log() - 1).mean()
+        kl_loss = kl_audio + kl_text
+
+        return {
+            'F1': audio_wav_p,
+            'F2': audio_spec_p,
+            'F3': audio_mfcc_p,
+            'F4': fusion_logits,
+            'M': fusion_logits,
+            'A': audio_logits,
+            'T': text_logits,
+            'logits': fusion_logits,
+            'audio_fused': audio_repr,
+            'text_fused': text_repr,
+            'mu_audio': mu_audio,
+            'var_audio': var_audio,
+            'mu_text': mu_text,
+            'var_text': var_text,
+            'weight_a': weight_audio,
+            'weight_t': weight_text,
+            'z_audio': audio_proj,
+            'z_text': text_proj,
+            'contrastive_loss': cont_loss,
+            'kl_loss': kl_loss
+        }

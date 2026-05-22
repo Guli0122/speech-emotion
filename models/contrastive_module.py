@@ -55,38 +55,44 @@ class CrossModalContrastiveLoss(nn.Module):
         super(CrossModalContrastiveLoss, self).__init__()
         self.tau = temperature
 
-    def forward(self, audio_features, text_features):
+    def forward(self, audio_features, text_features, positive_mask=None):
         """
         Compute symmetric InfoNCE loss.
 
         Args:
             audio_features: [batch, dim] L2-normalized audio features after projection head
             text_features: [batch, dim] L2-normalized text features after projection head
+            positive_mask: optional [batch, batch] bool tensor. This is useful when
+                several audio segments in the same mini-batch come from the same
+                utterance and therefore share the same text feature.
         Returns:
             loss: scalar contrastive loss
         """
         batch_size = audio_features.shape[0]
+        if batch_size <= 1:
+            return audio_features.new_tensor(0.0)
 
         # Compute similarity matrix: [batch, batch]
         # sim(u,v) = (u·v) / (||u||·||v||) - but inputs are already L2 normalized
         similarity_matrix = torch.matmul(audio_features, text_features.T) / self.tau
 
-        # Labels are the diagonal - each sample's audio matches its own text
-        # For InfoNCE, we use the diagonal as positive samples
+        if positive_mask is None:
+            positive_mask = torch.eye(batch_size, dtype=torch.bool, device=audio_features.device)
+        else:
+            positive_mask = positive_mask.to(device=audio_features.device, dtype=torch.bool)
+            positive_mask = positive_mask | torch.eye(batch_size, dtype=torch.bool, device=audio_features.device)
 
-        # Compute log softmax over rows (audio-to-text)
-        log_probs = F.log_softmax(similarity_matrix, dim=1)
+        neg_inf = torch.finfo(similarity_matrix.dtype).min
 
-        # Positive loss: only the diagonal elements (i,i)
-        # L_a = -1/N Σ log(exp(sim_ii/τ) / Σ_j exp(sim_ij/τ))
-        # This equals -1/N * Σ log_softmax[i,i]
-        positive_loss = -log_probs.diag().mean()
+        # Audio-to-text: sum probability mass over all valid positives.
+        log_probs_a2t = F.log_softmax(similarity_matrix, dim=1)
+        pos_log_probs_a2t = log_probs_a2t.masked_fill(~positive_mask, neg_inf)
+        positive_loss = -torch.logsumexp(pos_log_probs_a2t, dim=1).mean()
 
-        # Compute log softmax over columns (text-to-audio)
-        log_probs_t = F.log_softmax(similarity_matrix.T, dim=1)
-
-        # L_t = -1/N Σ log(exp(sim_ii/τ) / Σ_j exp(sim_ji/τ))
-        positive_loss_t = -log_probs_t.diag().mean()
+        # Text-to-audio.
+        log_probs_t2a = F.log_softmax(similarity_matrix.T, dim=1)
+        pos_log_probs_t2a = log_probs_t2a.masked_fill(~positive_mask.T, neg_inf)
+        positive_loss_t = -torch.logsumexp(pos_log_probs_t2a, dim=1).mean()
 
         # Symmetric loss
         loss = 0.5 * (positive_loss + positive_loss_t)
@@ -105,7 +111,8 @@ class MultiModalContrastiveLoss(nn.Module):
         super(MultiModalContrastiveLoss, self).__init__()
         self.contrastive_loss = CrossModalContrastiveLoss(temperature)
 
-    def forward(self, audio_spec_proj, audio_mfcc_proj, audio_wav_proj, text_proj):
+    def forward(self, audio_spec_proj, audio_mfcc_proj, audio_wav_proj, text_proj,
+                positive_mask=None):
         """
         Args:
             audio_spec_proj: [batch, dim] projected spectrogram features
@@ -115,9 +122,9 @@ class MultiModalContrastiveLoss(nn.Module):
         Returns:
             total_loss: combined contrastive loss
         """
-        loss_spec = self.contrastive_loss(audio_spec_proj, text_proj)
-        loss_mfcc = self.contrastive_loss(audio_mfcc_proj, text_proj)
-        loss_wav = self.contrastive_loss(audio_wav_proj, text_proj)
+        loss_spec = self.contrastive_loss(audio_spec_proj, text_proj, positive_mask)
+        loss_mfcc = self.contrastive_loss(audio_mfcc_proj, text_proj, positive_mask)
+        loss_wav = self.contrastive_loss(audio_wav_proj, text_proj, positive_mask)
 
         total_loss = loss_spec + loss_mfcc + loss_wav
 
