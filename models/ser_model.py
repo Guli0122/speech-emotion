@@ -336,6 +336,8 @@ class Ser_Model_A5Full(nn.Module):
             nn.LayerNorm(hidden_dim),
             nn.Linear(hidden_dim, num_classes)
         )
+        nn.init.zeros_(self.fusion_classifier[1].weight)
+        nn.init.zeros_(self.fusion_classifier[1].bias)
 
     def encode_audio(self, audio_spec, audio_mfcc, audio_wav):
         audio_mfcc = F.normalize(audio_mfcc, p=2, dim=2)
@@ -391,7 +393,8 @@ class Ser_Model_A5Full(nn.Module):
         mu_text, var_text = self.text_gaussian(text_repr)
         fused_repr, weight_audio, weight_text = self.precision_fusion(
             mu_audio, var_audio, mu_text, var_text)
-        fusion_logits = self.fusion_classifier(fused_repr)
+        fusion_delta = self.fusion_classifier(fused_repr)
+        fusion_logits = audio_logits + fusion_delta
 
         audio_proj = self.audio_projector(audio_repr)
         text_proj = self.text_projector(text_repr)
@@ -412,6 +415,7 @@ class Ser_Model_A5Full(nn.Module):
             'M': fusion_logits,
             'A': audio_logits,
             'T': text_logits,
+            'fusion_delta': fusion_delta,
             'logits': fusion_logits,
             'audio_fused': audio_repr,
             'text_fused': text_repr,

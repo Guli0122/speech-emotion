@@ -29,23 +29,33 @@ lr          = '0.00001'
 random_seed = 111
 gpu = '1'
 gpu_ids = ['0']
-save_label = str_time
+experiment_mode = 'a5_full'  # audio_only | contrastive_only | a5_full
+save_label = f'{str_time}_{experiment_mode}'
 
-# Model params. Set use_text_model=False to reproduce the original audio-only
-# CA-MSER branch with the same split and optimizer settings.
-use_text_model = True
+# Model params. The three modes share the same pkl path, speaker split,
+# optimizer, and original segment-level evaluation protocol.
+use_text_model = experiment_mode == 'a5_full'
+use_contrastive_only = experiment_mode == 'contrastive_only'
 contrastive_weight = '0.1'
 wav2vec2_path = '/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/wav2vec2-base-960h'
 text_model_name = '/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/bert-base-uncased'
 text_version = 'clean'
+diagnose_a5_branches = True
+
+# A5Full has newly initialized text/alignment/fusion heads, so it needs a
+# longer patience than the original audio-only CA-MSER setting.
+if use_text_model:
+    early_stop = '20'
+    min_epochs = '20'
 
 # Loss weights (for new model)
-lambda_clip = '0.01'
-beta_audio  = '0.1'
-beta_text   = '0.1'
+lambda_clip = '0.005'
+beta_audio  = '0.2'
+beta_text   = '0.05'
 beta_seg    = '0.05'
-lambda_kl   = '0.00001'
+lambda_kl   = '0.000001'
 clip_temperature = '0.07'
+head_lr_multiplier = '10.0'
 
 # Modality dropout
 p_drop_audio = '0.0'
@@ -94,11 +104,20 @@ for repeat in range(repeat_kfold):
                 '--beta_seg', beta_seg,
                 '--lambda_kl', lambda_kl,
                 '--clip_temperature', clip_temperature,
+                '--head_lr_multiplier', head_lr_multiplier,
                 '--p_drop_audio', p_drop_audio,
                 '--p_drop_text', p_drop_text,
             ])
+            if diagnose_a5_branches:
+                argv_list.append('--diagnose_a5_branches')
             if freeze_wav2vec2:
                 argv_list.append('--freeze_wav2vec2')
+        elif use_contrastive_only:
+            argv_list.extend([
+                '--multimodal',
+                '--wav2vec2_path', wav2vec2_path,
+                '--contrastive_weight', contrastive_weight,
+            ])
 
         stat = train_ser.main(parse_arguments(argv_list[1:]))
         all_stat.append(stat)

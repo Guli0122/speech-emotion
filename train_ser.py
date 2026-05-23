@@ -47,10 +47,12 @@ def main(args):
         'beta_seg': args.beta_seg,
         'lambda_kl': args.lambda_kl,
         'clip_temperature': args.clip_temperature,
+        'head_lr_multiplier': args.head_lr_multiplier,
         'p_drop_audio': args.p_drop_audio,
         'p_drop_text': args.p_drop_text,
         'max_seg_per_utt': args.max_seg_per_utt,
         'freeze_wav2vec2': args.freeze_wav2vec2,
+        'diagnose_a5_branches': args.diagnose_a5_branches,
     }
 
     print('*' * 40)
@@ -116,12 +118,16 @@ def parse_arguments(argv):
     parser.add_argument('--beta_seg', type=float, default=0.1)
     parser.add_argument('--lambda_kl', type=float, default=0.0001)
     parser.add_argument('--clip_temperature', type=float, default=0.07)
+    parser.add_argument('--head_lr_multiplier', type=float, default=10.0,
+        help='Learning-rate multiplier for newly added A5 text/alignment/fusion heads.')
     parser.add_argument('--p_drop_audio', type=float, default=0.1)
     parser.add_argument('--p_drop_text', type=float, default=0.1)
     parser.add_argument('--max_seg_per_utt', type=int, default=8,
         help='Legacy utterance-level A5 option; not used by the original-protocol A5Full path.')
     parser.add_argument('--freeze_wav2vec2', action='store_true',
         help='Freeze Wav2Vec2 parameters in the A5 full model.')
+    parser.add_argument('--diagnose_a5_branches', action='store_true',
+        help='For A5Full, print WA/UA for fusion, audio-only, and text-only logits during evaluation.')
 
     return parser.parse_args(argv)
 
@@ -352,6 +358,7 @@ def test(mode, params, model, criterion_ce, test_dataset, batch_size, device,
          return_matrix=False, multimodal=False, a5full=False):
     total_loss = 0
     test_preds_segs = []
+    branch_preds_segs = {'A': [], 'T': []} if a5full and params.get('diagnose_a5_branches', False) else None
     test_loader = torch.utils.data.DataLoader(
         test_dataset, batch_size=batch_size, shuffle=False)
 
@@ -375,6 +382,9 @@ def test(mode, params, model, criterion_ce, test_dataset, batch_size, device,
             else:
                 test_outputs = model(test_data_spec_batch, test_data_mfcc_batch, test_data_audio_batch)
             test_preds_segs.append(f.log_softmax(test_outputs['M'], dim=1).cpu())
+            if branch_preds_segs is not None:
+                branch_preds_segs['A'].append(f.log_softmax(test_outputs['A'], dim=1).cpu())
+                branch_preds_segs['T'].append(f.log_softmax(test_outputs['T'], dim=1).cpu())
 
             test_loss = criterion_ce(test_outputs['M'], test_labels_batch)
             total_loss += test_loss.item()
@@ -386,6 +396,16 @@ def test(mode, params, model, criterion_ce, test_dataset, batch_size, device,
     assert len(test_preds) == test_dataset.n_actual_samples
     test_wa = test_dataset.weighted_accuracy(test_preds)
     test_ua = test_dataset.unweighted_accuracy(test_preds)
+
+    if branch_preds_segs is not None:
+        branch_lines = [f"{mode} A5 logits | M WA:{test_wa * 100:.2f} UA:{test_ua * 100:.2f}"]
+        for key, label in [('A', 'audio'), ('T', 'text')]:
+            branch_preds = np.vstack(branch_preds_segs[key])
+            branch_preds = test_dataset.get_preds(branch_preds)
+            branch_wa = test_dataset.weighted_accuracy(branch_preds) * 100
+            branch_ua = test_dataset.unweighted_accuracy(branch_preds) * 100
+            branch_lines.append(f"{label} WA:{branch_wa:.2f} UA:{branch_ua:.2f}")
+        print(" | ".join(branch_lines))
 
     results = (test_loss, test_wa * 100, test_ua * 100)
 
@@ -429,7 +449,33 @@ def train(dataset, params, save_label='default'):
         model = Ser_Model().to(device)
 
     print(f"Trainable params: {count_parameters(model)}")
-    optimizer = optim.AdamW(model.parameters(), lr=params['lr'])
+    if a5full:
+        head_prefixes = (
+            'text_encoder',
+            'audio_projector',
+            'text_projector',
+            'audio_gaussian',
+            'text_gaussian',
+            'text_classifier',
+            'fusion_classifier',
+        )
+        base_params = []
+        head_params = []
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if name.startswith(head_prefixes):
+                head_params.append(param)
+            else:
+                base_params.append(param)
+        head_lr = params['lr'] * params.get('head_lr_multiplier', 10.0)
+        optimizer = optim.AdamW([
+            {'params': base_params, 'lr': params['lr']},
+            {'params': head_params, 'lr': head_lr},
+        ])
+        print(f"A5 optimizer: base_lr={params['lr']} head_lr={head_lr}")
+    else:
+        optimizer = optim.AdamW(model.parameters(), lr=params['lr'])
     criterion_ce = nn.CrossEntropyLoss()
 
     loss_fmt = "{:.04f}"
