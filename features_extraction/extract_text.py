@@ -94,7 +94,9 @@ def _lookup_transcription(wav_path: str, database_dir: str,
             continue
         if transcript_path not in transcript_cache:
             transcript_cache[transcript_path] = _parse_transcript_file(transcript_path)
-        return transcript_cache[transcript_path].get(utt_id, "")
+        text = transcript_cache[transcript_path].get(utt_id)
+        if text is not None:
+            return text
 
     return ""
 
@@ -161,7 +163,8 @@ class TextFeatureExtractor:
 
 
 def extract_text_features_for_speaker(speaker_files: Dict, database_dir: str,
-                                      text_extractor: TextFeatureExtractor = None) -> Dict:
+                                      text_extractor: TextFeatureExtractor = None,
+                                      max_empty_ratio: float = 0.2) -> Dict:
     """
     Extract text features for all utterances of each speaker.
 
@@ -199,6 +202,11 @@ def extract_text_features_for_speaker(speaker_files: Dict, database_dir: str,
             if empty_count > 0:
                 ratio = empty_count / len(utt_texts) * 100
                 print(f"[WARN] Speaker {speaker_id}: {empty_count}/{len(utt_texts)} empty transcripts ({ratio:.2f}%).")
+            if empty_count / len(utt_texts) > max_empty_ratio:
+                raise RuntimeError(
+                    f"Too many empty transcripts for speaker {speaker_id}: "
+                    f"{empty_count}/{len(utt_texts)}. Check dataset_dir and IEMOCAP transcript paths."
+                )
 
             text_features = text_extractor.extract_batch(utt_texts)
             speaker_text_data[speaker_id] = {

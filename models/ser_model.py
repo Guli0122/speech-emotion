@@ -108,6 +108,33 @@ class Ser_Model(nn.Module):
         return output
 
 
+class Ser_Model_TextOnly(nn.Module):
+    """Text-only baseline using the BERT features stored in the PKL file."""
+
+    def __init__(self, text_dim=768, hidden_dim=128, num_classes=4):
+        super(Ser_Model_TextOnly, self).__init__()
+        self.text_encoder = TextEncoder(
+            input_dim=text_dim,
+            hidden_dim=256,
+            output_dim=hidden_dim,
+        )
+        self.text_classifier = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, num_classes),
+        )
+
+    def forward(self, text_features):
+        text_repr = self.text_encoder(text_features)
+        text_logits = self.text_classifier(text_repr)
+        return {
+            'F4': text_logits,
+            'M': text_logits,
+            'T': text_logits,
+            'logits': text_logits,
+            'text_fused': text_repr,
+        }
+
+
 class Ser_Model_MultiModal(nn.Module):
     """
     Multi-modal SER model with audio + text + cross-modal contrastive learning.
@@ -285,10 +312,20 @@ class Ser_Model_A5Full(nn.Module):
                  hidden_dim=128,
                  num_classes=4,
                  temperature=0.07,
-                 freeze_wav2vec2=False):
+                 freeze_wav2vec2=False,
+                 softmax_wav_attention=False,
+                 fusion_delta_scale=1.0,
+                 fusion_mode='uncertainty'):
         super(Ser_Model_A5Full, self).__init__()
 
+        if fusion_mode not in ('deterministic', 'uncertainty'):
+            raise ValueError(
+                "fusion_mode must be 'deterministic' or 'uncertainty'")
+
         self.hidden_dim = hidden_dim
+        self.softmax_wav_attention = softmax_wav_attention
+        self.fusion_delta_scale = fusion_delta_scale
+        self.fusion_mode = fusion_mode
 
         # === Original CA-MSER audio branches ===
         self.alexnet_model = SER_AlexNet(num_classes=num_classes, in_ch=3, pretrained=True)
@@ -355,7 +392,7 @@ class Ser_Model_A5Full(nn.Module):
 
         spec_mfcc = torch.cat([audio_spec_p, audio_mfcc_p], dim=-1)
         audio_spec_mfcc_att = self.post_spec_mfcc_att_dropout(spec_mfcc)
-        audio_spec_mfcc_att = F.relu(self.post_spec_mfcc_att_layer(audio_spec_mfcc_att), inplace=False)
+        audio_spec_mfcc_att = self.post_spec_mfcc_att_layer(audio_spec_mfcc_att)
 
         audio_wav_hidden = self.wav2vec2_model(audio_wav).last_hidden_state
         if audio_spec_mfcc_att.shape[-1] != audio_wav_hidden.shape[1]:
@@ -365,6 +402,10 @@ class Ser_Model_A5Full(nn.Module):
                 mode='linear',
                 align_corners=False
             ).squeeze(1)
+        if self.softmax_wav_attention:
+            audio_spec_mfcc_att = F.softmax(audio_spec_mfcc_att, dim=-1)
+        else:
+            audio_spec_mfcc_att = F.relu(audio_spec_mfcc_att, inplace=False)
         audio_spec_mfcc_att = audio_spec_mfcc_att.reshape(audio_spec_mfcc_att.shape[0], 1, -1)
 
         audio_wav_p = torch.matmul(audio_spec_mfcc_att, audio_wav_hidden)
@@ -391,10 +432,15 @@ class Ser_Model_A5Full(nn.Module):
 
         mu_audio, var_audio = self.audio_gaussian(audio_repr)
         mu_text, var_text = self.text_gaussian(text_repr)
-        fused_repr, weight_audio, weight_text = self.precision_fusion(
-            mu_audio, var_audio, mu_text, var_text)
+        if self.fusion_mode == 'uncertainty':
+            fused_repr, weight_audio, weight_text = self.precision_fusion(
+                mu_audio, var_audio, mu_text, var_text)
+        else:
+            fused_repr = 0.5 * (audio_repr + text_repr)
+            weight_audio = audio_repr.new_full((audio_repr.shape[0], 1), 0.5)
+            weight_text = text_repr.new_full((text_repr.shape[0], 1), 0.5)
         fusion_delta = self.fusion_classifier(fused_repr)
-        fusion_logits = audio_logits + fusion_delta
+        fusion_logits = audio_logits + self.fusion_delta_scale * fusion_delta
 
         audio_proj = self.audio_projector(audio_repr)
         text_proj = self.text_projector(text_repr)

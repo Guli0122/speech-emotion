@@ -8,6 +8,8 @@ tqdm==4.62.1
 torch==1.7.0
 fairseq==0.10.2
 transformers==4.10.2
+requests==2.26.0
+charset-normalizer==2.0.12
 imblearn==0.0
 librosa==0.8.1
 Pillow==8.3.2

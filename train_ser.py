@@ -5,7 +5,12 @@ from data_utils import SERDataset, text_audio_collate_fn, build_text_audio_datas
 from data_utils import TrainDataset, TestDataset
 import torch
 import numpy as np
-from models.ser_model import Ser_Model, Ser_Model_MultiModal, Ser_Model_A5Full
+from models.ser_model import (
+    Ser_Model,
+    Ser_Model_A5Full,
+    Ser_Model_MultiModal,
+    Ser_Model_TextOnly,
+)
 from models.ser_text_audio_model import TextAudioSERModel
 import torch.nn as nn
 import torch.optim as optim
@@ -39,6 +44,7 @@ def main(args):
         'contrastive_weight': args.contrastive_weight,
         'wav2vec2_path': args.wav2vec2_path,
         'use_text_model': args.use_text_model,
+        'text_only': args.text_only,
         'text_model_name': args.text_model_name,
         'text_version': args.text_version,
         'lambda_clip': args.lambda_clip,
@@ -48,11 +54,17 @@ def main(args):
         'lambda_kl': args.lambda_kl,
         'clip_temperature': args.clip_temperature,
         'head_lr_multiplier': args.head_lr_multiplier,
+        'fusion_delta_scale': args.fusion_delta_scale,
+        'fusion_mode': args.fusion_mode,
         'p_drop_audio': args.p_drop_audio,
         'p_drop_text': args.p_drop_text,
         'max_seg_per_utt': args.max_seg_per_utt,
         'freeze_wav2vec2': args.freeze_wav2vec2,
         'diagnose_a5_branches': args.diagnose_a5_branches,
+        'class_weight_mode': args.class_weight_mode,
+        'label_aware_contrastive': args.label_aware_contrastive,
+        'softmax_wav_attention': args.softmax_wav_attention,
+        'disable_text_if_constant': args.disable_text_if_constant,
     }
 
     print('*' * 40)
@@ -98,7 +110,7 @@ def parse_arguments(argv):
     parser.add_argument('--lr', type=float, default=0.0001)
     parser.add_argument('--seed', type=int, default=100)
     parser.add_argument('--gpu', type=int, default=1)
-    parser.add_argument('--gpu_ids', type=list, default=[0])
+    parser.add_argument('--gpu_ids', nargs='+', default=['0'])
     parser.add_argument('--save_label', type=str, default=None)
     parser.add_argument('--oversampling', action='store_true')
     parser.add_argument('--pretrained', action='store_true')
@@ -109,6 +121,8 @@ def parse_arguments(argv):
     # A5Full parameters
     parser.add_argument('--use_text_model', action='store_true',
         help='Use the original-protocol A5Full audio-text model.')
+    parser.add_argument('--text_only', action='store_true',
+        help='Train the text-only ablation on the BERT features stored in the PKL.')
     parser.add_argument('--text_model_name', type=str,
         default='/data/yxf/CA-MSER-BERT/features_extraction/pretrained_model/bert-base-uncased')
     parser.add_argument('--text_version', type=str, default='clean')
@@ -120,6 +134,11 @@ def parse_arguments(argv):
     parser.add_argument('--clip_temperature', type=float, default=0.07)
     parser.add_argument('--head_lr_multiplier', type=float, default=10.0,
         help='Learning-rate multiplier for newly added A5 text/alignment/fusion heads.')
+    parser.add_argument('--fusion_delta_scale', type=float, default=1.0,
+        help='Scale for A5 text/fusion residual added to audio logits.')
+    parser.add_argument('--fusion_mode', type=str, default='uncertainty',
+        choices=['deterministic', 'uncertainty'],
+        help='Use equal-weight deterministic fusion or precision-weighted uncertainty fusion.')
     parser.add_argument('--p_drop_audio', type=float, default=0.1)
     parser.add_argument('--p_drop_text', type=float, default=0.1)
     parser.add_argument('--max_seg_per_utt', type=int, default=8,
@@ -128,6 +147,15 @@ def parse_arguments(argv):
         help='Freeze Wav2Vec2 parameters in the A5 full model.')
     parser.add_argument('--diagnose_a5_branches', action='store_true',
         help='For A5Full, print WA/UA for fusion, audio-only, and text-only logits during evaluation.')
+    parser.add_argument('--class_weight_mode', type=str, default='none',
+        choices=['none', 'inverse', 'inverse_sqrt'],
+        help='Use train-set class weights for CE loss. inverse_sqrt is usually safer for WA/UA balance.')
+    parser.add_argument('--label_aware_contrastive', action='store_true',
+        help='Treat same-emotion audio/text pairs in the mini-batch as extra positives for A5 contrastive loss.')
+    parser.add_argument('--softmax_wav_attention', action='store_true',
+        help='Normalize A5 Wav2Vec time attention with softmax instead of unnormalized ReLU weights.')
+    parser.add_argument('--disable_text_if_constant', action='store_true',
+        help='If text features are constant, disable text losses and fusion residual for A5Full.')
 
     return parser.parse_args(argv)
 
@@ -355,7 +383,7 @@ def train_tau_ca_mser(features_data, params, save_label='default'):
 # =============================================================================
 
 def test(mode, params, model, criterion_ce, test_dataset, batch_size, device,
-         return_matrix=False, multimodal=False, a5full=False):
+         return_matrix=False, multimodal=False, a5full=False, text_only=False):
     total_loss = 0
     test_preds_segs = []
     branch_preds_segs = {'A': [], 'T': []} if a5full and params.get('diagnose_a5_branches', False) else None
@@ -366,21 +394,29 @@ def test(mode, params, model, criterion_ce, test_dataset, batch_size, device,
 
     with tqdm(test_loader) as td:
         for test_batch in td:
-            test_data_spec_batch = test_batch['seg_spec'].to(device)
-            test_data_mfcc_batch = test_batch['seg_mfcc'].to(device)
-            test_data_audio_batch = test_batch['seg_audio'].to(device)
             test_labels_batch = test_batch['seg_label'].to(device, dtype=torch.long)
 
-            if a5full:
+            if text_only:
                 test_data_text_batch = test_batch['seg_text'].to(device).float()
-                test_outputs = model(test_data_spec_batch, test_data_mfcc_batch,
-                                     test_data_audio_batch, test_data_text_batch)
-            elif multimodal:
-                test_data_text_batch = test_batch['seg_text'].to(device)
-                test_outputs = model(test_data_spec_batch, test_data_mfcc_batch,
-                                     test_data_audio_batch, test_data_text_batch)
+                test_outputs = model(test_data_text_batch)
             else:
-                test_outputs = model(test_data_spec_batch, test_data_mfcc_batch, test_data_audio_batch)
+                test_data_spec_batch = test_batch['seg_spec'].to(device)
+                test_data_mfcc_batch = test_batch['seg_mfcc'].to(device)
+                test_data_audio_batch = test_batch['seg_audio'].to(device)
+                if a5full:
+                    test_data_text_batch = test_batch['seg_text'].to(device).float()
+                    test_outputs = model(test_data_spec_batch, test_data_mfcc_batch,
+                                         test_data_audio_batch, test_data_text_batch)
+                elif multimodal:
+                    test_data_text_batch = test_batch['seg_text'].to(device)
+                    test_outputs = model(test_data_spec_batch, test_data_mfcc_batch,
+                                         test_data_audio_batch, test_data_text_batch)
+                else:
+                    test_outputs = model(
+                        test_data_spec_batch,
+                        test_data_mfcc_batch,
+                        test_data_audio_batch,
+                    )
             test_preds_segs.append(f.log_softmax(test_outputs['M'], dim=1).cpu())
             if branch_preds_segs is not None:
                 branch_preds_segs['A'].append(f.log_softmax(test_outputs['A'], dim=1).cpu())
@@ -430,19 +466,39 @@ def train(dataset, params, save_label='default'):
         print("gpu name: CPU")
 
     device = torch.device("cuda:0") if params['use_gpu'] == 1 and torch.cuda.is_available() else torch.device("cpu")
+    text_only = params.get('text_only', False)
     a5full = params.get('use_text_model', False)
+    if text_only and a5full:
+        raise ValueError("--text_only and --use_text_model are mutually exclusive")
     multimodal = params.get('multimodal', False) and not a5full
     contrastive_weight = params.get('contrastive_weight', 0.1)
     wav2vec2_path = params.get('wav2vec2_path')
+
+    if (a5full or text_only) and params.get('disable_text_if_constant', False):
+        if text_features_are_constant(train_dataset.data_text):
+            if text_only:
+                raise ValueError(
+                    "Text-only ablation cannot run because the PKL text features are constant.")
+            print("[WARN] Text features are constant on the training split; "
+                  "disabling A5 text losses and fusion residual for this fold.")
+            params['lambda_clip'] = 0.0
+            params['beta_text'] = 0.0
+            params['lambda_kl'] = 0.0
+            params['fusion_delta_scale'] = 0.0
 
     if a5full:
         model_kwargs = {
             'temperature': params.get('clip_temperature', 0.07),
             'freeze_wav2vec2': params.get('freeze_wav2vec2', False),
+            'softmax_wav_attention': params.get('softmax_wav_attention', False),
+            'fusion_delta_scale': params.get('fusion_delta_scale', 1.0),
+            'fusion_mode': params.get('fusion_mode', 'uncertainty'),
         }
         if wav2vec2_path:
             model_kwargs['wav2vec2_path'] = wav2vec2_path
         model = Ser_Model_A5Full(**model_kwargs).to(device)
+    elif text_only:
+        model = Ser_Model_TextOnly().to(device)
     elif multimodal:
         model = Ser_Model_MultiModal(wav2vec2_path=wav2vec2_path).to(device) if wav2vec2_path else Ser_Model_MultiModal().to(device)
     else:
@@ -474,9 +530,20 @@ def train(dataset, params, save_label='default'):
             {'params': head_params, 'lr': head_lr},
         ])
         print(f"A5 optimizer: base_lr={params['lr']} head_lr={head_lr}")
+    elif text_only:
+        text_lr = params['lr'] * params.get('head_lr_multiplier', 10.0)
+        optimizer = optim.AdamW(model.parameters(), lr=text_lr)
+        print(f"Text-only optimizer: lr={text_lr}")
     else:
         optimizer = optim.AdamW(model.parameters(), lr=params['lr'])
-    criterion_ce = nn.CrossEntropyLoss()
+    class_weights = make_class_weights(
+        train_dataset.seg_label,
+        num_classes=train_dataset.num_classes,
+        mode=params.get('class_weight_mode', 'none'),
+        device=device,
+    )
+    criterion_train_ce = nn.CrossEntropyLoss(weight=class_weights)
+    criterion_eval_ce = nn.CrossEntropyLoss()
 
     loss_fmt = "{:.04f}"
     acc_fmt2 = "{:.02f}"
@@ -497,42 +564,56 @@ def train(dataset, params, save_label='default'):
         with tqdm(train_loader) as td:
             for train_batch in td:
                 optimizer.zero_grad()
-                train_data_spec_batch = train_batch['seg_spec'].to(device)
-                train_data_mfcc_batch = train_batch['seg_mfcc'].to(device)
-                train_data_audio_batch = train_batch['seg_audio'].to(device)
                 train_labels_batch = train_batch['seg_label'].to(device, dtype=torch.long)
 
-                if a5full:
+                if text_only:
                     train_data_text_batch = train_batch['seg_text'].to(device).float()
-                    utt_ids = train_batch.get('seg_utt_id')
-                    positive_mask = None
-                    if utt_ids is not None:
-                        utt_ids = utt_ids.to(device)
-                        positive_mask = utt_ids.unsqueeze(0).eq(utt_ids.unsqueeze(1))
-
-                    outputs = model(train_data_spec_batch, train_data_mfcc_batch,
-                                    train_data_audio_batch, train_data_text_batch,
-                                    return_contrastive=True,
-                                    positive_mask=positive_mask)
-                    train_loss = (criterion_ce(outputs['M'], train_labels_batch) +
-                                  params.get('lambda_clip', 0.1) * outputs['contrastive_loss'] +
-                                  params.get('beta_audio', 0.2) * criterion_ce(outputs['A'], train_labels_batch) +
-                                  params.get('beta_text', 0.2) * criterion_ce(outputs['T'], train_labels_batch) +
-                                  params.get('lambda_kl', 0.0001) * outputs['kl_loss'])
-                    total_clip += outputs['contrastive_loss'].item()
-                    total_kl += outputs['kl_loss'].item()
-                    total_w_a += outputs['weight_a'].mean().item()
-                    total_w_t += outputs['weight_t'].mean().item()
-                elif multimodal:
-                    train_data_text_batch = train_batch['seg_text'].to(device)
-                    outputs = model(train_data_spec_batch, train_data_mfcc_batch,
-                                    train_data_audio_batch, train_data_text_batch,
-                                    return_contrastive=True)
-                    train_loss = criterion_ce(outputs['logits'], train_labels_batch) + \
-                                contrastive_weight * outputs['contrastive_loss']
+                    outputs = model(train_data_text_batch)
+                    train_loss = criterion_train_ce(
+                        outputs['M'], train_labels_batch)
                 else:
-                    outputs = model(train_data_spec_batch, train_data_mfcc_batch, train_data_audio_batch)
-                    train_loss = criterion_ce(outputs['M'], train_labels_batch)
+                    train_data_spec_batch = train_batch['seg_spec'].to(device)
+                    train_data_mfcc_batch = train_batch['seg_mfcc'].to(device)
+                    train_data_audio_batch = train_batch['seg_audio'].to(device)
+                    if a5full:
+                        train_data_text_batch = train_batch['seg_text'].to(device).float()
+                        utt_ids = train_batch.get('seg_utt_id')
+                        positive_mask = None
+                        if utt_ids is not None:
+                            utt_ids = utt_ids.to(device)
+                            positive_mask = utt_ids.unsqueeze(0).eq(utt_ids.unsqueeze(1))
+                        if params.get('label_aware_contrastive', False):
+                            label_mask = train_labels_batch.unsqueeze(0).eq(train_labels_batch.unsqueeze(1))
+                            positive_mask = label_mask if positive_mask is None else (positive_mask | label_mask)
+
+                        outputs = model(train_data_spec_batch, train_data_mfcc_batch,
+                                        train_data_audio_batch, train_data_text_batch,
+                                        return_contrastive=True,
+                                        positive_mask=positive_mask)
+                        train_loss = (criterion_train_ce(outputs['M'], train_labels_batch) +
+                                      params.get('lambda_clip', 0.1) * outputs['contrastive_loss'] +
+                                      params.get('beta_audio', 0.2) * criterion_train_ce(outputs['A'], train_labels_batch) +
+                                      params.get('beta_text', 0.2) * criterion_train_ce(outputs['T'], train_labels_batch) +
+                                      params.get('lambda_kl', 0.0001) * outputs['kl_loss'])
+                        total_clip += outputs['contrastive_loss'].item()
+                        total_kl += outputs['kl_loss'].item()
+                        total_w_a += outputs['weight_a'].mean().item()
+                        total_w_t += outputs['weight_t'].mean().item()
+                    elif multimodal:
+                        train_data_text_batch = train_batch['seg_text'].to(device)
+                        outputs = model(train_data_spec_batch, train_data_mfcc_batch,
+                                        train_data_audio_batch, train_data_text_batch,
+                                        return_contrastive=True)
+                        train_loss = criterion_train_ce(outputs['logits'], train_labels_batch) + \
+                                    contrastive_weight * outputs['contrastive_loss']
+                    else:
+                        outputs = model(
+                            train_data_spec_batch,
+                            train_data_mfcc_batch,
+                            train_data_audio_batch,
+                        )
+                        train_loss = criterion_train_ce(
+                            outputs['M'], train_labels_batch)
 
                 train_preds.append(f.log_softmax(outputs['M'], dim=1).cpu().detach().numpy())
                 train_loss.backward()
@@ -548,9 +629,9 @@ def train(dataset, params, save_label='default'):
         all_train_ua.append(acc_fmt2.format(train_ua))
 
         with torch.no_grad():
-            val_result = test('VAL', params, model, criterion_ce, val_dataset,
+            val_result = test('VAL', params, model, criterion_eval_ce, val_dataset,
                               batch_size=64, device=device, multimodal=multimodal,
-                              a5full=a5full)
+                              a5full=a5full, text_only=text_only)
             val_loss, val_wa, val_ua = val_result[0], val_result[1], val_result[2]
 
             if val_wa + val_ua > best_val_acc:
@@ -572,9 +653,10 @@ def train(dataset, params, save_label='default'):
 
     with torch.no_grad():
         model.load_state_dict(torch.load(save_path, map_location=device))
-        test_result, conf = test('TEST', params, model, criterion_ce, test_dataset,
+        test_result, conf = test('TEST', params, model, criterion_eval_ce, test_dataset,
                                   batch_size=64, device=device, return_matrix=True,
-                                  multimodal=multimodal, a5full=a5full)
+                                  multimodal=multimodal, a5full=a5full,
+                                  text_only=text_only)
         print("*" * 40)
         print(f"RESULTS: Loss:{test_result[0]:.4f} WA:{test_result[1]:.2f} UA:{test_result[2]:.2f}")
         print(f"Confusion matrix:\n{conf[1]}")
@@ -597,6 +679,38 @@ def seed_everything(seed):
         torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
+
+
+def make_class_weights(labels, num_classes, mode, device):
+    if mode == 'none':
+        return None
+
+    counts = np.bincount(np.asarray(labels, dtype=np.int64), minlength=num_classes).astype(np.float32)
+    safe_counts = np.maximum(counts, 1.0)
+    weights = safe_counts.sum() / (num_classes * safe_counts)
+    if mode == 'inverse_sqrt':
+        weights = np.sqrt(weights)
+    weights = weights / weights.mean()
+
+    print(f"Class counts: {counts.astype(np.int64).tolist()}")
+    print(f"CE class weights ({mode}): {[round(float(w), 4) for w in weights]}")
+    return torch.tensor(weights, dtype=torch.float32, device=device)
+
+
+def text_features_are_constant(text_features, atol=1e-6):
+    if text_features is None:
+        return True
+    text_features = np.asarray(text_features)
+    if text_features.size == 0:
+        return True
+    if not np.isfinite(text_features).all():
+        return True
+
+    flat = text_features.reshape(text_features.shape[0], -1)
+    if flat.shape[0] <= 1:
+        return True
+    max_delta = np.max(np.abs(flat - flat[0]))
+    return max_delta <= atol
 
 
 def count_parameters(model):
